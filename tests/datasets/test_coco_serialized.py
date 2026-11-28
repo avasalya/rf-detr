@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Ashesh Vasalya (avasalya, asheshvasalya@gmail.com). All Rights Reserved.
 # Licensed under the Apache License, Version 2.0
 # ------------------------------------------------------------------------
-"""``CocoDetection(serialize_annotations=True)`` returns the same samples while its workers share the annotations."""
+"""``CocoDetection(serialize_annotations=True)``: same samples, shared annotations, and survives image-read errors."""
 
 from __future__ import annotations
 
@@ -136,3 +136,55 @@ class TestBuildersSerializeOnlyUnevaluatedTrainSplit:
     )
     def test_serialize_flag(self, builder: Any, image_set: str, compute_train_metrics: bool, expected: bool) -> None:
         assert call_builder(builder, image_set, compute_train_metrics) is expected
+
+
+def flaky_decode(fail_paths: set[str], failures: int) -> Any:
+    """Return a ``decode_image`` stand-in raising ``ENODATA`` ``failures`` times for each path in ``fail_paths``.
+
+    Examples:
+        >>> decode = flaky_decode({"a.jpg"}, 1)
+        >>> try:
+        ...     decode(Path("a.jpg"), None)
+        ... except OSError as error:
+        ...     error.errno
+        61
+        >>> decode(Path("a.jpg"), None)[1]
+        (1.0, 1.0)
+    """
+    remaining = {name: failures for name in fail_paths}
+
+    def decode(path: Path, draft_size: int | None) -> tuple[np.ndarray, tuple[float, float]]:
+        if remaining.get(path.name, 0) > 0:
+            remaining[path.name] -= 1
+            raise OSError(61, "No data available")
+        return np.zeros((4, 4, 3), dtype=np.uint8), (1.0, 1.0)
+
+    return decode
+
+
+class TestImageReadErrors:
+    def test_transient_error_retried(self, tmp_path: Path) -> None:
+        _, serialized = build_pair(tmp_path)
+        with (
+            patch("rfdetr.datasets.coco.decode_image", flaky_decode({"1.jpg"}, 2)),
+            patch("rfdetr.datasets.coco.time.sleep"),
+        ):
+            assert serialized[0][1]["image_id"].item() == 1
+
+    def test_persistent_error_substituted_in_train_split(self, tmp_path: Path) -> None:
+        _, serialized = build_pair(tmp_path)
+        with (
+            patch("rfdetr.datasets.coco.decode_image", flaky_decode({"1.jpg"}, 10**6)),
+            patch("rfdetr.datasets.coco.time.sleep"),
+            patch("rfdetr.datasets.coco.random.randrange", return_value=2),
+        ):
+            assert serialized[0][1]["image_id"].item() == 3
+
+    def test_persistent_error_raised_in_evaluated_split(self, tmp_path: Path) -> None:
+        plain, _ = build_pair(tmp_path)
+        with (
+            patch("rfdetr.datasets.coco.decode_image", flaky_decode({"1.jpg"}, 10**6)),
+            patch("rfdetr.datasets.coco.time.sleep"),
+            pytest.raises(OSError),
+        ):
+            plain[0]

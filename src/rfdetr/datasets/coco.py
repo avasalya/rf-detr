@@ -1,6 +1,6 @@
 # ------------------------------------------------------------------------
 # COMET3D: modified for detrpose_v2 (pose stream, part metrics, adaptive LR, FAMO, auto resources), per-source
-#   train annotation manifests and serialized train annotations
+#   train annotation manifests, serialized train annotations and image-read retries
 # Copyright (c) 2026 Ashesh Vasalya (avasalya, asheshvasalya@gmail.com). All Rights Reserved.
 # Adapted from RF-DETR (original notice below). Licensed under the Apache License, Version 2.0
 # ------------------------------------------------------------------------
@@ -28,6 +28,8 @@ from __future__ import annotations
 import gc
 import json
 import pickle
+import random
+import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -60,6 +62,12 @@ from rfdetr.datasets.transforms import AlbumentationsWrapper, Normalize
 from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
+
+# Network filesystems (ABCI Lustre) can fail a read transiently (e.g. ``OSError: [Errno 61] No data available``); one
+# such error in one DataLoader worker kills its rank and hangs every other rank until the NCCL timeout.
+IMAGE_READ_RETRIES = 3
+IMAGE_READ_BACKOFF_S = 1.0
+MAX_REFETCH = 100
 
 _COCO_MAX_SIZE = 1333
 
@@ -822,10 +830,38 @@ class CocoDetection(torchvision.datasets.CocoDetection):  # type: ignore[misc]
         Returns:
             Decoded RGB image and its horizontal/vertical decode scales, both ``1.0`` when the decoder did not reduce.
         """
-        pixels, scales = decode_image(Path(self.root) / file_name, self._draft_size)
-        return Image.fromarray(pixels), scales
+        path = Path(self.root) / file_name
+        for attempt in range(IMAGE_READ_RETRIES):
+            try:
+                pixels, scales = decode_image(path, self._draft_size)
+                return Image.fromarray(pixels), scales
+            except OSError as error:
+                if attempt == IMAGE_READ_RETRIES - 1:
+                    raise
+                logger.warning("Read of %s failed (%s); retry %d/%d", path, error, attempt + 1, IMAGE_READ_RETRIES - 1)
+                time.sleep(IMAGE_READ_BACKOFF_S * 2**attempt)
+        raise AssertionError("unreachable")
 
     def __getitem__(self, idx: int) -> tuple[Any, Any]:
+        """Return the transformed sample at ``idx``.
+
+        An unevaluated train split (``serialize_annotations=True``) replaces an image that stays unreadable after
+        :data:`IMAGE_READ_RETRIES` with a random other one, as Detectron2's ``MapDataset`` and mmengine's
+        ``BaseDataset(max_refetch=...)`` do, so one bad file cannot stop a multi-node run. Evaluated splits raise: a
+        substitute would be scored against the wrong ground truth.
+        """
+        if self._records is None:
+            return self._get_sample(idx)
+        for _ in range(MAX_REFETCH):
+            try:
+                return self._get_sample(idx)
+            except OSError as error:
+                substitute = random.randrange(len(self))
+                logger.warning("Skipping unreadable train image %d (%s); using %d instead", idx, error, substitute)
+                idx = substitute
+        raise RuntimeError(f"{MAX_REFETCH} consecutive train images unreadable under {self.root}")
+
+    def _get_sample(self, idx: int) -> tuple[Any, Any]:
         image_id = self.ids[idx]
         if self._records is None:
             file_name, annotations = self.coco.loadImgs(image_id)[0]["file_name"], self._load_target(image_id)
