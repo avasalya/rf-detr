@@ -753,10 +753,11 @@ class ModelConfig(BaseConfig):
     keypoint_cross_attn: bool = True
     inter_instance_kp_attn: bool = False
     keypoint_decoder: Literal["grouppose", "detrpose", "detrpose_v2"] = "grouppose"
-    # detrpose_v2 only: options of the original-DETRPose pose stream. Keys (defaults): heads (8), points (4),
-    # dim_feedforward (1024), reg_max (32), reg_scale (4.0), dn_number (20), dn_label_noise_ratio (0.5),
-    # extra_heads (True), learnable_tgt_init (True), activation_checkpointing (False), spawn_topk (100, training),
-    # spawn_topk_eval (50), ddq (False), ddq_dense_topk (900), ddq_iou_threshold (0.8), ddq_mode ("box" | "pose").
+    # detrpose_v2 only: options of the original-DETRPose layers of the unified decoder (each of the dec_layers layers
+    # runs the RF-DETR box layer, then a DETRPose layer on [box, instance, K kps] of every query). Keys (defaults):
+    # heads (8), points (4), dim_feedforward (1024), reg_max (32), reg_scale (4.0), dn_number (20),
+    # dn_label_noise_ratio (0.5), extra_heads (True), learnable_tgt_init (True), activation_checkpointing (False),
+    # ddq (False), ddq_dense_topk (900), ddq_iou_threshold (0.8), ddq_mode ("box" | "pose").
     detrpose_v2: dict[str, Any] = Field(default_factory=dict)
     # Pyramid levels of the second projector (dual_projector); None = projector_scale. detrpose_v2 uses P3/P4/P5.
     cross_attn_projector_scale: list[Literal["P3", "P4", "P5"]] | None = None

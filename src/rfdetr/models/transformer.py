@@ -36,6 +36,9 @@ from rfdetr.models.heads.keypoints import ConditionalQueryInitializer, KeypointG
 from rfdetr.models.math import MLP
 from rfdetr.models.ops.modules import MSDeformAttn
 from rfdetr.utilities.compiler import is_compiling
+from rfdetr.utilities.logger import get_logger
+
+logger = get_logger()
 
 
 def _tracer_absent() -> bool:
@@ -360,8 +363,11 @@ class Transformer(nn.Module):
         # deformable offsets) is not overwritten by the generic xavier pass.
         self.pose_stream: DETRPoseV2Stream | None = None
         v2 = dict(detrpose_v2 or {})
-        self.pose_spawn_topk = int(v2.pop("spawn_topk", 100))
-        self.pose_spawn_topk_eval = int(v2.pop("spawn_topk_eval", 50))
+        # Unified decoder: every box query carries a pose, so the former top-M spawn options have no effect.
+        for removed in ("spawn_topk", "spawn_topk_eval"):
+            if removed in v2:
+                v2.pop(removed)
+                logger.warning("detrpose_v2.%s is ignored: every box query carries a pose (unified decoder)", removed)
         self.pose_class_index = int(v2.pop("class_index", 0))
         self.ddq = bool(v2.pop("ddq", False))
         self.ddq_dense_topk = int(v2.pop("ddq_dense_topk", 900))
@@ -376,11 +382,13 @@ class Transformer(nn.Module):
                     "keypoint_decoder='detrpose_v2' supports exactly one keypoint class (person); "
                     f"num_keypoints_per_class={self.num_keypoints_per_class}"
                 )
+            if num_registers > 0:
+                raise ValueError("keypoint_decoder='detrpose_v2' does not support decoder register tokens")
             self.pose_class_index = keypoint_classes[0]
             self.pose_stream = DETRPoseV2Stream(
                 hidden_dim=d_model,
                 num_body_points=self.num_keypoints_per_class[self.pose_class_index],
-                num_queries=max(self.pose_spawn_topk, self.pose_spawn_topk_eval),
+                num_queries=num_queries,
                 **v2,
             )
 
@@ -492,56 +500,34 @@ class Transformer(nn.Module):
 
         return take(refpoint_embed_ts), take(memory_ts), take(boxes_ts), take(cls_ts)
 
-    def _run_pose_stream(
-        self,
-        memory_ts: Tensor,
-        boxes_ts: Tensor,
-        cls_ts: Tensor,
-        levels: list[Tensor],
-        targets: list[dict[str, Tensor]] | None,
-        image_size: tuple[int, int] | None,
-        group_count: int,
+    def _begin_pose_stream(
+        self, memory_ts: Tensor, boxes_ts: Tensor, levels: list[Tensor], group_count: int
     ) -> dict[str, Any]:
-        """Spawn pose queries from each group's top-M person candidates and run the DETRPose stream.
+        """Build the pose tokens of every box query (unified decoder) and start the pose decode.
 
         Args:
-            memory_ts: Two-stage selected tokens ``[B, G * nq, C]`` (group-major).
+            memory_ts: Two-stage selected tokens ``[B, G * nq, C]`` (group-major); one per box query.
             boxes_ts: Two-stage boxes ``[B, G * nq, 4]`` (cxcywh); their centres are the pose anchors.
-            cls_ts: Two-stage class logits ``[B, G * nq, n_cls]``; the person column ranks candidates.
             levels: Pose-stream feature maps (projector #2 levels).
-            targets: Training targets (CDN).
-            image_size: Input ``(H, W)`` in pixels.
             group_count: Groups ``G`` in this forward.
 
         Returns:
-            The stream's outputs plus ``candidates [B, G, M]`` (per-group query indices) and ``groups``.
+            Pose decode state (see :meth:`DETRPoseV2Stream.begin`).
         """
         assert self.pose_stream is not None
         bs, total, dim = memory_ts.shape
         nq = total // group_count
-        spawn = self.pose_spawn_topk if self.training else self.pose_spawn_topk_eval
-        m = min(spawn, nq)
-        person_logits = cls_ts[..., self.pose_class_index].detach().view(bs, group_count, nq)
-        candidates = person_logits.topk(m, dim=-1)[1]  # [B, G, M], sorted by score
-        cand_memory = memory_ts.view(bs, group_count, nq, dim).gather(2, candidates[..., None].expand(-1, -1, -1, dim))
-        cand_anchor = (
-            boxes_ts.detach()
-            .view(bs, group_count, nq, 4)[..., :2]
-            .gather(2, candidates[..., None].expand(-1, -1, -1, 2))
-            .clamp(0, 1)
-        )
-        out = self.pose_stream(
-            levels,
-            cand_memory.flatten(0, 1),
-            cand_anchor.flatten(0, 1),
-            groups=group_count,
-            targets=targets if self.training else None,
-            image_size=image_size,
-            person_label=self.pose_class_index,
-        )
-        out["candidates"] = candidates
-        out["groups"] = group_count
-        return out
+        query_memory = memory_ts.view(bs, group_count, nq, dim).flatten(0, 1)
+        query_anchor = boxes_ts.detach().view(bs, group_count, nq, 4)[..., :2].clamp(0, 1).flatten(0, 1)
+        return self.pose_stream.begin(levels, query_memory, query_anchor, groups=group_count)
+
+    def _pose_step(self, state: dict[str, Any], layer_id: int, output: Tensor) -> Tensor:
+        """Pose layer ``layer_id`` on the box decoder's tokens ``[B, G * nq, C]``; returns the updated tokens."""
+        assert self.pose_stream is not None
+        bs, total, dim = output.shape
+        groups = state["groups"]
+        box_tgt = output.reshape(bs * groups, total // groups, dim)  # batch-major groups, as the pose tokens
+        return self.pose_stream.step(state, layer_id, box_tgt).reshape(bs, total, dim)
 
     def get_valid_ratio(self, mask: Tensor) -> Tensor:
         _, height, width = mask.shape
@@ -999,17 +985,13 @@ class Transformer(nn.Module):
                 )
 
         pose_outputs: dict[str, Any] | None = None
+        pose_state: dict[str, Any] | None = None
+        pose_levels = list(cross_attn_srcs) if cross_attn_srcs is not None else list(srcs)
         if self.pose_stream_enabled:
-            assert self.two_stage and cls_ts is not None
-            pose_outputs = self._run_pose_stream(
-                memory_ts,
-                boxes_ts,
-                cls_ts,
-                list(cross_attn_srcs) if cross_attn_srcs is not None else list(srcs),
-                targets,
-                image_size,
-                group_detr,
-            )
+            # Unified decoder: every box query gets pose tokens here; the box decoder below steps one DETRPose layer
+            # after each of its own layers (``pose_step``), and the decode is finished after it.
+            assert self.two_stage and self.dec_layers > 0
+            pose_state = self._begin_pose_stream(memory_ts, boxes_ts, pose_levels, group_detr)
 
         enc_kp_predictions = None
         init_kp_ref_xy = None
@@ -1107,7 +1089,28 @@ class Transformer(nn.Module):
                 tgt_keypoints=tgt_keypoints,
                 init_kp_ref_xy=init_kp_ref_xy,
                 kp_cross_attn_memory=kp_cross_attn_memory,
+                pose_step=(
+                    (lambda layer_id, output: self._pose_step(pose_state, layer_id, output))
+                    if pose_state is not None
+                    else None
+                ),
             )
+            if pose_state is not None:
+                assert self.pose_stream is not None
+                bs_pose, total_queries = memory_ts.shape[:2]
+                pose_outputs = self.pose_stream.end(
+                    pose_state,
+                    pose_levels,
+                    targets=targets if self.training else None,
+                    image_size=image_size,
+                    person_label=self.pose_class_index,
+                )
+                # Every query carries a pose: candidates are the identity layout ``[B, G, nq]`` of the box queries.
+                nq = total_queries // group_detr
+                pose_outputs["candidates"] = (
+                    torch.arange(nq, device=memory_ts.device).view(1, 1, nq).expand(bs_pose, group_detr, nq)
+                )
+                pose_outputs["groups"] = group_detr
 
             kp_ref_offsets = None
             if self.use_grouppose_keypoints and len(decoder_outputs) > 2:
@@ -1319,8 +1322,11 @@ class TransformerDecoder(nn.Module):
         tgt_keypoints: Tensor | None = None,
         init_kp_ref_xy: Tensor | None = None,
         kp_cross_attn_memory: Tensor | None = None,
+        pose_step: Callable[[int, Tensor], Tensor] | None = None,
     ) -> Tensor | tuple[Tensor, ...]:
         assert refpoints_unsigmoid is not None
+        if pose_step is not None and self.enable_keypoint_processing:
+            raise ValueError("pose_step (detrpose_v2) cannot be combined with in-layer keypoint processing")
         output = tgt
 
         intermediate = []
@@ -1442,6 +1448,10 @@ class TransformerDecoder(nn.Module):
                     spatial_shapes_hw=spatial_shapes_hw,
                     level_start_index=level_start_index,
                 )
+                if pose_step is not None:
+                    # detrpose_v2 unified decoder: DETRPose layer ``layer_id`` on [box, instance, K kps] per query,
+                    # inside this decoder layer (as GroupPose's keypoint block), before the intermediate norm.
+                    output = pose_step(layer_id, output)
 
             if not self.lite_refpoint_refine:
                 assert self.bbox_embed is not None

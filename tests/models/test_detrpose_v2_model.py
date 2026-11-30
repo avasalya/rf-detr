@@ -21,7 +21,7 @@ from rfdetr.training.callbacks.resolution_schedule import resolution_for_epoch
 from rfdetr.training.module_model import FlatCosineLambda
 from rfdetr.utilities.tensors import NestedTensor
 
-D, B, NQ, K, L, G, M = 32, 2, 8, 5, 3, 2, 4
+D, B, NQ, K, L, G = 32, 2, 8, 5, 3, 2
 SHAPES = [(8, 8)]
 POSE_SHAPES = [(16, 16), (8, 8), (4, 4)]
 
@@ -62,8 +62,6 @@ def _build(ddq: bool = False, ddq_mode: str = "box") -> LWDETR:
             "dec_n_points": 2,
             "dim_feedforward": 64,
             "oks_sigmas": [0.05] * K,
-            "spawn_topk": M,
-            "spawn_topk_eval": M - 1,
             "ddq": ddq,
             "ddq_dense_topk": 2 * NQ,
             "ddq_mode": ddq_mode,
@@ -116,25 +114,31 @@ class TestOutputs:
         assert out["pred_logits"].shape == (B, G * NQ, 2)
         assert len(out["aux_outputs"]) == L - 1
         assert all(a["pred_keypoints"].shape == (B, G * NQ, K, 8) for a in out["aux_outputs"])
-        assert out["pose_valid"].sum(dim=1).tolist() == [G * M] * B
+        assert out["pose_valid"].all()  # unified decoder: every query of every group carries a pose
         assert out["enc_outputs"]["pred_keypoints"].shape == (B, G * NQ, K, 8)
         assert "pose_pre_outputs" in out and "pose_dn" in out
 
-    def test_eval_spawns_eval_topk_and_all_layers(self) -> None:
+    def test_eval_every_query_has_a_pose_and_all_layers(self) -> None:
         model = _build().eval()
         with torch.no_grad():
             out = model(_samples())
         assert out["pred_keypoints"].shape == (B, NQ, K, 8)
-        assert out["pose_valid"].sum(dim=1).tolist() == [M - 1] * B
+        assert out["pose_valid"].all()
         assert len(out["aux_outputs"]) == L - 1  # every layer visible to viz_decoder_layers.py
         assert "pose_dn" not in out
 
-    def test_queries_without_pose_cannot_report_a_person(self) -> None:
+    def test_box_tokens_are_updated_by_the_pose_layers(self) -> None:
+        """Unified decoder: the box token joins each DETRPose within-instance attention, so its outputs depend on it.
+
+        The box-stream class logits are compared (the zero-initialised box head keeps boxes at their references).
+        """
         model = _build().eval()
         with torch.no_grad():
-            out = model(_samples())
-        person = out["pred_logits"][..., 0]
-        assert (person[~out["pose_valid"]] < person[out["pose_valid"]].min()).all()
+            reference = model(_samples())["pred_logits"]
+            for update in model.transformer.pose_stream.box_update:
+                update.scale.fill_(1.0)
+            coupled = model(_samples())["pred_logits"]
+        assert not torch.allclose(reference, coupled)
 
     def test_score_fusion_starts_at_box_stream_logit(self) -> None:
         model = _build().eval()
@@ -231,7 +235,7 @@ class TestCDN:
         from rfdetr.models.heads.detrpose_v2 import prepare_for_cdn
 
         out = prepare_for_cdn(
-            _targets(), 20, 0.5, num_queries=M, num_classes=1, num_keypoints=K, hidden_dim=D,
+            _targets(), 20, 0.5, num_queries=NQ, num_classes=1, num_keypoints=K, hidden_dim=D,
             label_enc=torch.nn.Embedding(2, D), pose_enc=torch.nn.Embedding(K, D), img_dim=(64, 64),
             sigmas=torch.full((K,), 0.05), person_label=0, device=torch.device("cpu"),
         )
@@ -239,7 +243,7 @@ class TestCDN:
         tokens, refs, mask, meta = out
         assert meta["known_targets"][1].numel() == 0  # box-only person
         assert tokens.shape == (B, meta["pad_size"], 1 + K, D)
-        assert mask.shape == (meta["pad_size"] + M, meta["pad_size"] + M)
+        assert mask.shape == (meta["pad_size"] + NQ, meta["pad_size"] + NQ)
         assert mask[meta["pad_size"]:, : meta["pad_size"]].all()  # matching queries cannot see DN
 
 

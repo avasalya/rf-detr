@@ -393,7 +393,8 @@ class DeformableTransformerDecoderLayer(nn.Module):
         attn_mask: Tensor | None = None,
         memory: Sequence[Tensor] | None = None,
         memory_spatial_shapes: Sequence[Sequence[int]] | None = None,
-    ) -> Tensor:
+        box_tgt: Tensor | None = None,
+    ) -> Tensor | tuple[Tensor, Tensor]:
         """Run one layer on ``tgt_pose [B, nq, 1 + K, C]`` (slot 0 = instance token).
 
         Args:
@@ -403,17 +404,28 @@ class DeformableTransformerDecoderLayer(nn.Module):
             attn_mask: Optional across-instance mask ``[nq, nq]`` (True = blocked; CDN).
             memory: Per level ``[B * heads, head_dim, H_l * W_l]``.
             memory_spatial_shapes: Per level ``(H_l, W_l)``.
+            box_tgt: Optional box token of each query ``[B, nq, C]`` (unified decoder). It joins the within-instance
+                self-attention as an extra token without positional query (as GroupPose's box token); only that
+                attention's output for it is returned, the caller owns its residual update. ``None`` runs the
+                original layer exactly.
 
         Returns:
-            Updated tokens ``[B, nq, 1 + K, C]``.
+            Updated tokens ``[B, nq, 1 + K, C]``; with ``box_tgt``, also the box token's within-attention output
+            ``[B, nq, C]``.
         """
         assert memory is not None and memory_spatial_shapes is not None
         bs, nq, num_kpt, d_model = tgt_pose.shape
 
         # within-instance self-attention; the original's in-place pos add also feeds values and residual.
         tgt_pose = _add_kp_pos(tgt_pose, tgt_pose_query_pos)
-        tokens = tgt_pose.flatten(0, 1)
-        tgt2 = self.within_attn(tokens, tokens, tokens, need_weights=False)[0].reshape(bs, nq, num_kpt, d_model)
+        box_delta = None
+        if box_tgt is None:
+            tokens = tgt_pose.flatten(0, 1)
+            tgt2 = self.within_attn(tokens, tokens, tokens, need_weights=False)[0].reshape(bs, nq, num_kpt, d_model)
+        else:
+            tokens = torch.cat([box_tgt.unsqueeze(2), tgt_pose], dim=2).flatten(0, 1)
+            out = self.within_attn(tokens, tokens, tokens, need_weights=False)[0].reshape(bs, nq, 1 + num_kpt, d_model)
+            box_delta, tgt2 = out[:, :, 0], out[:, :, 1:]
         tgt_pose = tgt_pose + self.within_dropout(tgt2)
         tgt_pose = self.within_norm(tgt_pose)
 
@@ -429,7 +441,8 @@ class DeformableTransformerDecoderLayer(nn.Module):
             tgt_pose.flatten(1, 2), tgt_pose_reference_points, memory, memory_spatial_shapes
         ).reshape(bs, nq, num_kpt, d_model)
         tgt_pose = self.gateway(tgt_pose, self.dropout1(tgt2_pose))
-        return self.forward_FFN(tgt_pose)
+        tgt_pose = self.forward_FFN(tgt_pose)
+        return tgt_pose if box_delta is None else (tgt_pose, box_delta)
 
 
 def _get_clones(module: nn.Module, num_clones: int) -> nn.ModuleList:
@@ -489,13 +502,17 @@ class PoseTransformerDecoder(nn.Module):
         attn_mask: Tensor | None,
         memory: Sequence[Tensor],
         spatial_shapes: Sequence[Sequence[int]],
-    ) -> Tensor:
+        box_tgt: Tensor | None = None,
+    ) -> Tensor | tuple[Tensor, Tensor]:
         if self.activation_checkpointing and self.training and torch.is_grad_enabled():
 
-            def run(out: Tensor, pos: Tensor, ref: Tensor, *mem: Tensor) -> Tensor:
-                return layer(out, pos, ref, attn_mask=attn_mask, memory=list(mem), memory_spatial_shapes=spatial_shapes)
+            def run(out: Tensor, pos: Tensor, ref: Tensor, box: Tensor | None, *mem: Tensor) -> Any:
+                return layer(
+                    out, pos, ref, attn_mask=attn_mask, memory=list(mem), memory_spatial_shapes=spatial_shapes,
+                    box_tgt=box,
+                )
 
-            return checkpoint(run, output, pose_query_pos, refpoint_pose_input, *memory, use_reentrant=False)
+            return checkpoint(run, output, pose_query_pos, refpoint_pose_input, box_tgt, *memory, use_reentrant=False)
         return layer(
             output,
             pose_query_pos,
@@ -503,7 +520,116 @@ class PoseTransformerDecoder(nn.Module):
             attn_mask=attn_mask,
             memory=memory,
             memory_spatial_shapes=spatial_shapes,
+            box_tgt=box_tgt,
         )
+
+    def begin(
+        self,
+        tgt: Tensor,
+        memory: Sequence[Tensor],
+        refpoints_sigmoid: Tensor,
+        pre_pose_head: nn.Module,
+        pose_head: nn.ModuleList,
+        class_head: nn.ModuleList,
+        lqe_head: nn.ModuleList,
+        feat_lqe: Tensor,
+        integral: Integral,
+        reg_scale: Tensor,
+        project: Tensor,
+        attn_mask: Tensor | None = None,
+        spatial_shapes: Sequence[Sequence[int]] | None = None,
+    ) -> dict[str, Any]:
+        """Start a layer-by-layer decode (arguments as :meth:`forward`); returns the loop state for :meth:`step`."""
+        assert spatial_shapes is not None
+        return {
+            "output": tgt,
+            "refpoint_pose": refpoints_sigmoid,
+            "output_pose_detach": 0,
+            "pred_corners_undetach": 0,
+            "poses": [], "logits": [], "refs": [], "corners": [], "hs": [],
+            "pre_poses": None, "pre_logits": None, "ref_pose_initial": None,
+            "memory": memory, "spatial_shapes": spatial_shapes, "attn_mask": attn_mask,
+            "pre_pose_head": pre_pose_head, "pose_head": pose_head, "class_head": class_head, "lqe_head": lqe_head,
+            "feat_lqe": feat_lqe, "integral": integral, "reg_scale": reg_scale, "project": project,
+        }
+
+    def step(self, state: dict[str, Any], layer_id: int, box_tgt: Tensor | None = None) -> Tensor | None:
+        """Run decoder layer ``layer_id`` and its FDR / class / LQE heads (one iteration of the original loop).
+
+        Args:
+            state: Loop state from :meth:`begin`, updated in place.
+            layer_id: Layer index; layers must be stepped in order.
+            box_tgt: Optional box token per query ``[B, nq, C]`` joining the within-instance self-attention.
+
+        Returns:
+            The box token's within-attention output ``[B, nq, C]`` when ``box_tgt`` is given, else ``None``.
+        """
+        layer = self.layers[layer_id]
+        refpoint_pose = state["refpoint_pose"]
+        refpoint_pose_input = refpoint_pose[:, :, None]
+        refpoint_only_pose = refpoint_pose[:, :, 1:]
+        pose_query_sine_embed = self.sine_embedding(refpoint_only_pose)
+        pose_query_pos = self.half_pose_ref_point_head(pose_query_sine_embed)
+        if layer_id > 0:
+            # The original adds this layer's positional query in place to its input, which aliases the previous
+            # layer's output and therefore ``output_pose_detach``; reproduce that side effect explicitly.
+            state["output_pose_detach"] = state["output_pose_detach"] + (
+                pose_query_pos.detach() if self.training else pose_query_pos
+            )
+
+        result = self._run_layer(
+            layer, state["output"], pose_query_pos, refpoint_pose_input, state["attn_mask"], state["memory"],
+            state["spatial_shapes"], box_tgt,
+        )
+        output, box_delta = (result, None) if box_tgt is None else result
+        state["output"] = output
+        output_pose = output[:, :, 1:]
+        output_instance = output[:, :, 0]
+
+        if layer_id == 0:
+            state["pre_poses"] = torch.sigmoid(state["pre_pose_head"](output_pose) + inverse_sigmoid(refpoint_only_pose))
+            state["pre_logits"] = state["class_head"][0](output_instance)
+            state["ref_pose_initial"] = state["pre_poses"].detach()
+        ref_pose_initial = state["ref_pose_initial"]
+
+        pred_corners = state["pose_head"][layer_id](output_pose + state["output_pose_detach"]) + state[
+            "pred_corners_undetach"
+        ]
+        refpoint_pose_without_center = distance2pose(
+            ref_pose_initial, state["integral"](pred_corners, state["project"]), state["reg_scale"]
+        )
+        refpoint_center_pose = torch.mean(refpoint_pose_without_center, dim=2, keepdim=True)
+        refpoint_pose = torch.cat([refpoint_center_pose, refpoint_pose_without_center], dim=2)
+
+        score = state["class_head"][layer_id](output_instance)
+        state["logits"].append(state["lqe_head"][layer_id](score, refpoint_pose_without_center, state["feat_lqe"]))
+        state["poses"].append(refpoint_pose_without_center)
+        state["corners"].append(pred_corners)
+        state["refs"].append(ref_pose_initial)
+        state["hs"].append(output_pose)
+
+        state["pred_corners_undetach"] = pred_corners
+        if self.training:
+            refpoint_pose = refpoint_pose.detach()
+            state["output_pose_detach"] = output_pose.detach()
+        else:
+            state["output_pose_detach"] = output_pose
+        state["refpoint_pose"] = refpoint_pose
+        return box_delta
+
+    @staticmethod
+    def end(state: dict[str, Any]) -> dict[str, Tensor]:
+        """Stack the per-layer outputs of a finished decode (see :meth:`forward` for the keys)."""
+        assert state["pre_poses"] is not None and state["pre_logits"] is not None
+        return {
+            "poses": torch.stack(state["poses"]),
+            "logits": torch.stack(state["logits"]),
+            "corners": torch.stack(state["corners"]),
+            "refs": torch.stack(state["refs"]),
+            "hs": torch.stack(state["hs"]),
+            "pre_poses": state["pre_poses"],
+            "pre_logits": state["pre_logits"],
+        }
 
     def forward(
         self,
@@ -521,7 +647,7 @@ class PoseTransformerDecoder(nn.Module):
         attn_mask: Tensor | None = None,
         spatial_shapes: Sequence[Sequence[int]] | None = None,
     ) -> dict[str, Tensor]:
-        """Run the decoder loop; returns every layer's poses, logits, FDR corners, references and hidden tokens.
+        """Run the whole original decoder loop (no box tokens); returns every layer's outputs.
 
         Args:
             tgt: Initial tokens ``[B, nq, 1 + K, C]``.
@@ -542,65 +668,13 @@ class PoseTransformerDecoder(nn.Module):
             ``poses [L, B, nq, K, 2]``, ``logits [L, B, nq, n_cls]``, ``corners``, ``refs``, ``hs [L, B, nq, K, C]``,
             ``pre_poses [B, nq, K, 2]``, ``pre_logits [B, nq, n_cls]``.
         """
-        assert spatial_shapes is not None
-        output = tgt
-        refpoint_pose = refpoints_sigmoid
-        output_pose_detach: Tensor | int = 0
-        pred_corners_undetach: Tensor | int = 0
-        dec_out_poses, dec_out_logits, dec_out_refs, dec_out_pred_corners, dec_out_hs = [], [], [], [], []
-        pre_poses = pre_scores = ref_pose_initial = None
-
-        for layer_id, layer in enumerate(self.layers):
-            refpoint_pose_input = refpoint_pose[:, :, None]
-            refpoint_only_pose = refpoint_pose[:, :, 1:]
-            pose_query_sine_embed = self.sine_embedding(refpoint_only_pose)
-            pose_query_pos = self.half_pose_ref_point_head(pose_query_sine_embed)
-            if layer_id > 0:
-                # The original adds this layer's positional query in place to its input, which aliases the previous
-                # layer's output and therefore ``output_pose_detach``; reproduce that side effect explicitly.
-                output_pose_detach = output_pose_detach + (pose_query_pos.detach() if self.training else pose_query_pos)
-
-            output = self._run_layer(
-                layer, output, pose_query_pos, refpoint_pose_input, attn_mask, memory, spatial_shapes
-            )
-            output_pose = output[:, :, 1:]
-            output_instance = output[:, :, 0]
-
-            if layer_id == 0:
-                pre_poses = torch.sigmoid(pre_pose_head(output_pose) + inverse_sigmoid(refpoint_only_pose))
-                pre_scores = class_head[0](output_instance)
-                ref_pose_initial = pre_poses.detach()
-            assert ref_pose_initial is not None
-
-            pred_corners = pose_head[layer_id](output_pose + output_pose_detach) + pred_corners_undetach
-            refpoint_pose_without_center = distance2pose(ref_pose_initial, integral(pred_corners, project), reg_scale)
-            refpoint_center_pose = torch.mean(refpoint_pose_without_center, dim=2, keepdim=True)
-            refpoint_pose = torch.cat([refpoint_center_pose, refpoint_pose_without_center], dim=2)
-
-            score = class_head[layer_id](output_instance)
-            dec_out_logits.append(lqe_head[layer_id](score, refpoint_pose_without_center, feat_lqe))
-            dec_out_poses.append(refpoint_pose_without_center)
-            dec_out_pred_corners.append(pred_corners)
-            dec_out_refs.append(ref_pose_initial)
-            dec_out_hs.append(output_pose)
-
-            pred_corners_undetach = pred_corners
-            if self.training:
-                refpoint_pose = refpoint_pose.detach()
-                output_pose_detach = output_pose.detach()
-            else:
-                output_pose_detach = output_pose
-
-        assert pre_poses is not None and pre_scores is not None
-        return {
-            "poses": torch.stack(dec_out_poses),
-            "logits": torch.stack(dec_out_logits),
-            "corners": torch.stack(dec_out_pred_corners),
-            "refs": torch.stack(dec_out_refs),
-            "hs": torch.stack(dec_out_hs),
-            "pre_poses": pre_poses,
-            "pre_logits": pre_scores,
-        }
+        state = self.begin(
+            tgt, memory, refpoints_sigmoid, pre_pose_head, pose_head, class_head, lqe_head, feat_lqe, integral,
+            reg_scale, project, attn_mask=attn_mask, spatial_shapes=spatial_shapes,
+        )
+        for layer_id in range(self.num_layers):
+            self.step(state, layer_id)
+        return self.end(state)
 
 
 def prepare_for_cdn(
@@ -737,8 +811,25 @@ def prepare_for_cdn(
     return input_query_label.unflatten(-1, (-1, hidden_dim)), input_query_pose, attn_mask, dn_meta
 
 
+class BoxTokenUpdate(nn.Module):
+    """``LayerNorm(box + scale * delta)`` with ``scale`` initialised to ``1e-6`` (GroupPose's box-token update)."""
+
+    def __init__(self, d_model: int) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(1) * 1e-6)
+        self.norm = nn.LayerNorm(d_model)
+
+    def forward(self, box_tgt: Tensor, delta: Tensor) -> Tensor:
+        """Return the updated box token ``[..., C]``."""
+        return self.norm(box_tgt + delta * self.scale)
+
+
 class DETRPoseV2Stream(nn.Module):
-    """Pose-only query stream of DETRPose (6 layers, FDR, LQE, CDN), spawned from RF-DETR's two-stage selection.
+    """DETRPose pose layers (FDR, LQE, CDN) interleaved with RF-DETR's box decoder: one unified decoder.
+
+    Every box query carries ``1 + K`` pose tokens (instance + keypoints). Decoder layer ``l`` runs the RF-DETR box
+    layer on the box tokens, then the original DETRPose layer ``l`` on ``[box, instance, K keypoints]`` per query
+    (the box token joins only the within-instance attention and is updated through :class:`BoxTokenUpdate`).
 
     Parameter names follow the original ``Transformer`` so shape-compatible parts of an official DETRPose checkpoint
     can be loaded (``decoder.*``, ``keypoint_embedding``, ``instance_embedding``, ``class_embed``, ``pose_embed``, …).
@@ -826,6 +917,10 @@ class DETRPoseV2Stream(nn.Module):
             nn.init.constant_(self.extra_embed.layers[-1].weight.data, 0)
             nn.init.constant_(self.extra_embed.layers[-1].bias.data, 0)
 
+        # Unified decoder: per-layer residual update of the box token from the within-instance attention (GroupPose
+        # ``instance_kp_layer_scale`` + ``kp_inst_norm`` pattern), starting near zero so the box stream starts as RF-DETR.
+        self.box_update = nn.ModuleList([BoxTokenUpdate(hidden_dim) for _ in range(num_decoder_layers)])
+
         sigmas = torch.tensor(oks_sigmas if oks_sigmas is not None else [0.05] * num_body_points, dtype=torch.float32)
         if sigmas.numel() != num_body_points:
             raise ValueError(f"oks_sigmas has {sigmas.numel()} values, expected {num_body_points}")
@@ -885,6 +980,31 @@ class DETRPoseV2Stream(nn.Module):
         tgt_global = self.instance_embedding.weight[None, None].expand(bs, nq, -1, -1)
         return torch.cat([tgt_global, tgt_pose], dim=2), refs, enc_poses
 
+    def _decoder_args(
+        self, tgt: Tensor, refs: Tensor, levels: Sequence[Tensor], attn_mask: Tensor | None
+    ) -> dict[str, Any]:
+        value, spatial_shapes = self._memory_values(levels)
+        return {
+            "tgt": tgt,
+            "memory": value,
+            "refpoints_sigmoid": refs,
+            "spatial_shapes": spatial_shapes,
+            "attn_mask": attn_mask,
+            "pre_pose_head": self.pre_pose_embed,
+            "pose_head": self.pose_embed,
+            "class_head": self.class_embed,
+            "lqe_head": self.lqe_embed,
+            "feat_lqe": levels[0],
+            "reg_scale": self.reg_scale,
+            "integral": self.integral,
+            "project": weighting_function(self.reg_max, self.up, self.reg_scale),
+        }
+
+    def _with_extra(self, out: dict[str, Tensor]) -> dict[str, Tensor]:
+        if self.extra_embed is not None:
+            out["extra"] = self.extra_embed(out["hs"])
+        return out
+
     def _decode(
         self,
         tgt: Tensor,
@@ -892,56 +1012,59 @@ class DETRPoseV2Stream(nn.Module):
         levels: Sequence[Tensor],
         attn_mask: Tensor | None,
     ) -> dict[str, Tensor]:
-        value, spatial_shapes = self._memory_values(levels)
-        project = weighting_function(self.reg_max, self.up, self.reg_scale)
-        out = self.decoder(
-            tgt=tgt,
-            memory=value,
-            refpoints_sigmoid=refs,
-            spatial_shapes=spatial_shapes,
-            attn_mask=attn_mask,
-            pre_pose_head=self.pre_pose_embed,
-            pose_head=self.pose_embed,
-            class_head=self.class_embed,
-            lqe_head=self.lqe_embed,
-            feat_lqe=levels[0],
-            reg_scale=self.reg_scale,
-            integral=self.integral,
-            project=project,
-        )
-        if self.extra_embed is not None:
-            out["extra"] = self.extra_embed(out["hs"])
-        return out
+        """Pose-only decode (no box tokens): the original DETRPose loop. Used for the CDN reconstruction."""
+        return self._with_extra(self.decoder(**self._decoder_args(tgt, refs, levels, attn_mask)))
 
-    def forward(
+    def begin(
+        self, levels: Sequence[Tensor], query_memory: Tensor, query_anchor_xy: Tensor, groups: int = 1
+    ) -> dict[str, Any]:
+        """Build the pose tokens of every box query and start the unified decode.
+
+        Args:
+            levels: Pose-stream feature maps ``[B, C, H_l, W_l]`` (highest resolution first; LQE samples it).
+            query_memory: Two-stage tokens of the box queries ``[B * G, nq, C]`` (batch-major groups).
+            query_anchor_xy: Their anchors ``[B * G, nq, 2]`` (sigmoid image coords).
+            groups: ``G``; groups are folded into the batch so across-instance attention stays within a group.
+
+        Returns:
+            Decode state for :meth:`step` / :meth:`end`.
+        """
+        tgt, refs, enc_poses = self.initial_queries(query_memory, query_anchor_xy)
+        group_levels = [feat.repeat_interleave(groups, dim=0) for feat in levels] if groups > 1 else list(levels)
+        state = self.decoder.begin(**self._decoder_args(tgt, refs, group_levels, None))
+        state.update(tgt0=tgt, refs0=refs, enc_poses=enc_poses, groups=groups)
+        return state
+
+    def step(self, state: dict[str, Any], layer_id: int, box_tgt: Tensor) -> Tensor:
+        """Run pose layer ``layer_id`` with the box tokens ``[B * G, nq, C]``; returns the updated box tokens."""
+        box_delta = self.decoder.step(state, layer_id, box_tgt=box_tgt)
+        assert box_delta is not None
+        return self.box_update[layer_id](box_tgt, box_delta)
+
+    def end(
         self,
+        state: dict[str, Any],
         levels: Sequence[Tensor],
-        topk_memory: Tensor,
-        topk_anchor_xy: Tensor,
-        groups: int = 1,
         targets: list[dict[str, Tensor]] | None = None,
         image_size: tuple[int, int] | None = None,
         person_label: int = 0,
     ) -> dict[str, Any]:
-        """Run the pose stream for every group's candidates, plus CDN when training with targets.
+        """Finish the unified decode; adds the CDN reconstruction when training with targets.
 
         Args:
-            levels: Pose-stream feature maps ``[B, C, H_l, W_l]`` (highest resolution first; LQE samples it).
-            topk_memory: Candidate tokens ``[B, G, M, C]`` flattened to ``[B * G, M, C]`` (batch-major).
-            topk_anchor_xy: Candidate anchors ``[B * G, M, 2]``.
-            groups: ``G``; groups are folded into the batch so across-instance attention stays within a group.
+            state: Decode state after every layer was stepped.
+            levels: Pose-stream feature maps (un-repeated, ``[B, C, H_l, W_l]``).
             targets: Training targets (enables CDN).
             image_size: Input ``(H, W)`` in pixels (CDN noise scale).
             person_label: Target label of the person class.
 
         Returns:
-            Decoder outputs for ``[B * G, M]`` plus ``enc_poses``; ``dn`` (outputs over the DN slots and ``dn_meta``)
-            when CDN ran.
+            Per-layer decoder outputs for ``[B * G, nq]`` plus ``enc_poses``; ``dn`` (outputs over the DN slots and
+            ``dn_meta``) when CDN ran.
         """
-        tgt, refs, enc_poses = self.initial_queries(topk_memory, topk_anchor_xy)
-        group_levels = [feat.repeat_interleave(groups, dim=0) for feat in levels] if groups > 1 else list(levels)
-        out = self._decode(tgt, refs, group_levels, None)
-        out["enc_poses"] = enc_poses
+        out = self._with_extra(self.decoder.end(state))
+        out["enc_poses"] = state["enc_poses"]
+        tgt, refs, groups = state["tgt0"], state["refs0"], state["groups"]
 
         if self.training and targets is not None and self.dn_number > 0:
             assert image_size is not None
@@ -964,7 +1087,8 @@ class DETRPoseV2Stream(nn.Module):
                 dn_tgt, dn_refs_logit, attn_mask, dn_meta = dn
                 pad = dn_meta["pad_size"]
                 bs = len(targets)
-                # DN queries join group 0's matching queries, which cannot see them (original sequence layout).
+                # CDN reconstruction: a separate pose-only pass (DN queries carry no box token) over the DN queries
+                # followed by group 0's initial pose queries, which cannot see them (original sequence layout).
                 group0 = slice(0, None, groups)
                 tgt_dn = torch.cat([dn_tgt.to(tgt.dtype), tgt[group0]], dim=1)
                 refs_dn = torch.cat([dn_refs_logit.sigmoid().to(refs.dtype), refs[group0]], dim=1)
