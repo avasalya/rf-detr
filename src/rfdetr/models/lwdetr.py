@@ -817,6 +817,39 @@ class LWDETR(nn.Module):
             }
         return result
 
+    def _forward_export_detrpose_v2(self, transformer_outputs: tuple[Any, ...]) -> tuple[Tensor, Tensor, Tensor]:
+        """Export head of ``keypoint_decoder='detrpose_v2'``: the eval-mode merge of ``forward``, final layer only.
+
+        The pose stream runs unchanged inside the transformer (eval: one group, ``spawn_topk_eval`` candidates). Only
+        its last layer is merged, since that is all ``forward`` hands to ``PostProcess`` at inference, and the
+        exported box decoder already returns only its last layer (``[B, N, C]``, no layer axis).
+
+        Args:
+            transformer_outputs: ``Transformer.forward`` outputs ``(hs, ref, memory_ts, boxes_ts, pose_out, cls_ts)``.
+
+        Returns:
+            ``(boxes [B, N, 4], logits [B, N, n_cls], keypoints [B, N, K, 8])``, the same layout as GroupPose export.
+        """
+        hs, ref_unsigmoid, _, _, pose_out = transformer_outputs[:5]
+        if hs is None:
+            raise NotImplementedError("keypoint_decoder='detrpose_v2' export needs dec_layers > 0")
+        if self.bbox_reparam:
+            outputs_coord_delta = self.bbox_embed(hs)
+            outputs_coord_cxcy = outputs_coord_delta[..., :2] * ref_unsigmoid[..., 2:] + ref_unsigmoid[..., :2]
+            outputs_coord_wh = outputs_coord_delta[..., 2:].exp() * ref_unsigmoid[..., 2:]
+            outputs_coord = torch.concat([outputs_coord_cxcy, outputs_coord_wh], dim=-1)
+        else:
+            outputs_coord = (self.bbox_embed(hs) + ref_unsigmoid).sigmoid()
+        last_layer = {key: pose_out[key][-1:] for key in ("poses", "logits") if key in pose_out}
+        if pose_out.get("extra") is not None:
+            last_layer["extra"] = pose_out["extra"][-1:]
+        last_layer["candidates"] = pose_out["candidates"]
+        last_layer["groups"] = pose_out["groups"]
+        outputs_class, outputs_keypoints, _, _ = self._detrpose_v2_layer_outputs(
+            self.class_embed(hs).unsqueeze(0), last_layer
+        )
+        return outputs_coord, outputs_class[0], outputs_keypoints[0]
+
     def forward_export(self, tensors: Tensor) -> tuple[Tensor, ...]:
         """Run the export graph on a plain image batch.
 
@@ -827,8 +860,6 @@ class LWDETR(nn.Module):
             ``(boxes, logits)`` for detection, ``(boxes, logits, masks)`` for segmentation, or
             ``(boxes, logits, keypoints)`` for keypoint models.
         """
-        if self.pose_stream_enabled:
-            raise NotImplementedError("keypoint_decoder='detrpose_v2' does not support export yet")
         srcs, _, poss, cross_attn_srcs = self.backbone(tensors)
         # only use one group in inference
         refpoint_embed_weight = self.refpoint_embed.weight[: self.num_queries]
@@ -842,6 +873,8 @@ class LWDETR(nn.Module):
             query_feat_weight,
             cross_attn_srcs=cross_attn_srcs,
         )
+        if self.pose_stream_enabled:
+            return self._forward_export_detrpose_v2(transformer_outputs)
         if self.use_grouppose_keypoints:
             hs, ref_unsigmoid, hs_enc, ref_enc, keypoint_hs, enc_kp_predictions, _ = transformer_outputs[:7]
         else:

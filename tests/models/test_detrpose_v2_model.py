@@ -164,6 +164,24 @@ class TestOutputs:
         assert out["pred_logits"].shape == (B, G * NQ, 2)
 
 
+class TestExport:
+    def test_forward_export_matches_eval_forward(self) -> None:
+        """Export graph (unpadded input: no masks) returns the eval forward's final boxes, logits and keypoints."""
+        model = _build().eval()
+        with torch.no_grad():
+            expected = model(_samples())
+        feats, poss, pose_feats = model.backbone.return_value
+        model.backbone = MagicMock(
+            return_value=([f.tensors for f in feats], None, poss, [f.tensors for f in pose_feats])
+        )
+        model.export()
+        with torch.no_grad():
+            boxes, logits, keypoints = model(torch.randn(B, 3, 64, 64))
+        torch.testing.assert_close(boxes, expected["pred_boxes"])
+        torch.testing.assert_close(logits, expected["pred_logits"])
+        torch.testing.assert_close(keypoints, expected["pred_keypoints"])
+
+
 def _criterion() -> SetCriterion:
     matcher = HungarianMatcher(
         cost_class=2, cost_bbox=5, cost_giou=2, num_keypoints_per_class=[K], keypoint_l1_loss_coef=1.0,
