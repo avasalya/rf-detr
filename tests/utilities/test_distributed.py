@@ -14,7 +14,7 @@ import pytest
 import torch
 from pytorch_lightning.utilities.rank_zero import rank_zero_only
 
-from rfdetr.utilities.distributed import _is_launcher_main_process, all_gather
+from rfdetr.utilities.distributed import _ALL_GATHER_ATTEMPTS, _is_launcher_main_process, all_gather
 
 _RANK_ENV_VARS = (
     "RANK",
@@ -74,6 +74,19 @@ def _fake_all_gather(output_tensors, input_tensor) -> None:
     """
     for out in output_tensors:
         out.copy_(input_tensor)
+
+
+def _corrupting_all_gather(output_tensors, input_tensor) -> None:
+    """Stand-in for dist.all_gather whose received copy of the payload has its first byte flipped.
+
+    Examples:
+        >>> outs = [torch.zeros(2, dtype=torch.uint8)]
+        >>> _corrupting_all_gather(outs, torch.tensor([1, 2], dtype=torch.uint8))
+        >>> outs
+        [tensor([254,   2], dtype=torch.uint8)]
+    """
+    _fake_all_gather(output_tensors, input_tensor)
+    output_tensors[0][0] ^= 0xFF
 
 
 class TestIsLauncherMainProcess:
@@ -168,6 +181,7 @@ def test_all_gather_supports_cpu_without_tensor_truthiness_error() -> None:
     with (
         patch("rfdetr.utilities.distributed.get_world_size", return_value=2),
         patch("rfdetr.utilities.distributed.dist.all_gather", side_effect=_fake_all_gather),
+        patch("rfdetr.utilities.distributed.dist.all_reduce"),
         patch("rfdetr.utilities.distributed.is_dist_avail_and_initialized", return_value=True),
         patch("rfdetr.utilities.distributed.dist.get_backend", return_value="gloo"),
     ):
@@ -181,6 +195,7 @@ def test_all_gather_explicit_device_bypasses_backend_probe() -> None:
     with (
         patch("rfdetr.utilities.distributed.get_world_size", return_value=2),
         patch("rfdetr.utilities.distributed.dist.all_gather", side_effect=_fake_all_gather) as mock_all_gather,
+        patch("rfdetr.utilities.distributed.dist.all_reduce"),
         patch("rfdetr.utilities.distributed.dist.get_backend") as mock_get_backend,
     ):
         result = all_gather({"value": 7}, device=torch.device("cpu"))
@@ -201,12 +216,47 @@ def test_all_gather_explicit_device_wins_over_cuda_heuristic() -> None:
     with (
         patch("rfdetr.utilities.distributed.get_world_size", return_value=2),
         patch("rfdetr.utilities.distributed.dist.all_gather", side_effect=_fake_all_gather) as mock_all_gather,
+        patch("rfdetr.utilities.distributed.dist.all_reduce"),
         patch("rfdetr.utilities.distributed.torch.cuda.is_available", return_value=True),
     ):
         all_gather({"value": 7}, device=torch.device("cpu"))
 
     input_tensor = mock_all_gather.call_args.args[1]
     assert input_tensor.device == torch.device("cpu")
+
+
+class TestAllGatherIntegrity:
+    """all_gather detects received payload bytes that fail the sender's CRC32 and repeats the gather on all ranks."""
+
+    def test_repeats_gather_after_corrupted_payload(self) -> None:
+        """One corrupted delivery is retried; the caller gets the sender's data, not unpickled garbage."""
+        effects = iter([_fake_all_gather, _corrupting_all_gather, _fake_all_gather])
+        with (
+            patch("rfdetr.utilities.distributed.get_world_size", return_value=2),
+            patch(
+                "rfdetr.utilities.distributed.dist.all_gather",
+                side_effect=lambda outs, tensor: next(effects)(outs, tensor),
+            ) as mock_all_gather,
+            patch("rfdetr.utilities.distributed.dist.all_reduce"),
+        ):
+            result = all_gather({"labels": [1, 1]}, device=torch.device("cpu"))
+
+        assert result == [{"labels": [1, 1]}, {"labels": [1, 1]}]
+        assert mock_all_gather.call_count == 3
+
+    def test_raises_after_persistent_corruption(self) -> None:
+        """Every delivery corrupted: raise after the attempt budget instead of returning garbage or hanging."""
+        effects = iter([_fake_all_gather] + [_corrupting_all_gather] * _ALL_GATHER_ATTEMPTS)
+        with (
+            patch("rfdetr.utilities.distributed.get_world_size", return_value=2),
+            patch(
+                "rfdetr.utilities.distributed.dist.all_gather",
+                side_effect=lambda outs, tensor: next(effects)(outs, tensor),
+            ),
+            patch("rfdetr.utilities.distributed.dist.all_reduce"),
+            pytest.raises(RuntimeError, match="CRC32"),
+        ):
+            all_gather({"labels": [1, 1]}, device=torch.device("cpu"))
 
 
 def _xla_all_gather_worker(_local_index: int) -> None:

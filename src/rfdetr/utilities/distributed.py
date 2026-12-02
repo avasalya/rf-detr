@@ -16,11 +16,19 @@ from __future__ import annotations
 
 import os
 import pickle
+import zlib
 from typing import Any
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
+
+from rfdetr.utilities.logger import get_logger
+
+logger = get_logger()
+
+# Gathers repeated (on all ranks together) when a received payload fails its CRC32 before all_gather raises.
+_ALL_GATHER_ATTEMPTS = 3
 
 
 def is_dist_avail_and_initialized() -> bool:
@@ -133,8 +141,16 @@ def all_gather(data: Any, device: torch.device | None = None) -> list[Any]:
             explicitly — XLA has no dedicated ``dist`` backend name to probe, and defaulting to CPU would
             place gather buffers on the wrong device.
 
+    Every payload carries a CRC32 of its pickled bytes. A rank that receives bytes not matching the sender's CRC (a
+    transport/memory fault) would otherwise unpickle garbage alone and leave the other ranks blocked in their next
+    collective until the NCCL watchdog kills the job, so all ranks agree on the check and repeat the gather together
+    (up to ``_ALL_GATHER_ATTEMPTS`` times) before raising on every rank at once.
+
     Returns:
         List of data gathered from each rank.
+
+    Raises:
+        RuntimeError: If received bytes still fail their CRC after ``_ALL_GATHER_ATTEMPTS`` gathers (on every rank).
     """
     world_size = get_world_size()
     if world_size == 1:
@@ -147,30 +163,42 @@ def all_gather(data: Any, device: torch.device | None = None) -> list[Any]:
     buffer = pickle.dumps(data)
     tensor = torch.tensor(bytearray(buffer), dtype=torch.uint8, device=device)
 
-    # obtain Tensor size of each rank
+    # obtain Tensor size and CRC32 of each rank
     local_size = tensor.numel()
-    local_size_tensor = torch.tensor([local_size], device=device)
-    size_tensor_list = [torch.tensor([0], device=device) for _ in range(world_size)]
-    dist.all_gather(size_tensor_list, local_size_tensor)
-    size_list = [int(size.item()) for size in size_tensor_list]
+    local_meta = torch.tensor([local_size, zlib.crc32(buffer)], dtype=torch.int64, device=device)
+    meta_list = [torch.zeros(2, dtype=torch.int64, device=device) for _ in range(world_size)]
+    dist.all_gather(meta_list, local_meta)
+    size_list = [int(meta[0].item()) for meta in meta_list]
+    crc_list = [int(meta[1].item()) for meta in meta_list]
     max_size = max(size_list)
 
     # receiving Tensor from all ranks
     # we pad the tensor because torch all_gather does not support
     # gathering tensors of different shapes
-    tensor_list = []
-    for _ in size_list:
-        tensor_list.append(torch.empty((max_size,), dtype=torch.uint8, device=device))
     if local_size != max_size:
         padding = torch.empty(size=(max_size - local_size,), dtype=torch.uint8, device=device)
         tensor = torch.cat((tensor, padding), dim=0)
-    dist.all_gather(tensor_list, tensor)
+    for attempt in range(1, _ALL_GATHER_ATTEMPTS + 1):
+        tensor_list = [torch.empty((max_size,), dtype=torch.uint8, device=device) for _ in size_list]
+        dist.all_gather(tensor_list, tensor)
+        buffers = [received.cpu().numpy().tobytes()[:size] for size, received in zip(size_list, tensor_list)]
+        bad_sources = [src for src, (buf, crc) in enumerate(zip(buffers, crc_list)) if zlib.crc32(buf) != crc]
+        any_bad = torch.tensor([1 if bad_sources else 0], dtype=torch.int64, device=device)
+        dist.all_reduce(any_bad, op=dist.ReduceOp.MAX)
+        if int(any_bad.item()) == 0:
+            break
+        logger.warning(
+            "all_gather: rank %d received corrupted bytes from ranks %s (attempt %d/%d); repeating the gather on all "
+            "ranks.",
+            get_rank(),
+            bad_sources,
+            attempt,
+            _ALL_GATHER_ATTEMPTS,
+        )
+    else:
+        raise RuntimeError(f"all_gather: received bytes failed their CRC32 after {_ALL_GATHER_ATTEMPTS} attempts")
 
-    data_list = []
-    for size, tensor in zip(size_list, tensor_list):
-        buffer = tensor.cpu().numpy().tobytes()[:size]
-        data_list.append(pickle.loads(buffer))
-
+    data_list = [pickle.loads(buf) for buf in buffers]
     return data_list
 
 
