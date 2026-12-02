@@ -47,16 +47,19 @@ from typing import Any, Literal, cast
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torchmetrics
 from torch import Tensor
 from torchmetrics.detection import MeanAveragePrecision
 from torchmetrics.detection.helpers import CocoBackend
 
 from rfdetr.config import CocoEvalBackend
-from rfdetr.utilities.distributed import all_gather, get_world_size, is_dist_avail_and_initialized
+from rfdetr.utilities.distributed import all_gather, get_rank, get_world_size, is_dist_avail_and_initialized
 from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
+
+_INT32_MIN, _INT32_MAX = torch.iinfo(torch.int32).min, torch.iinfo(torch.int32).max
 
 _METRIC_INPUT_FIELDS = frozenset({"boxes", "scores", "labels", "masks", "iscrowd", "area"})
 _MAP_STATE_ATTRS = (
@@ -489,6 +492,8 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
         if self._coco_backend.requires_bbox and "bbox" not in self.iou_type:
             raise ValueError(f"backend={backend!r} requires 'bbox' among the IoU types; it needs a box per annotation")
         self._validate_private_contract()
+        # Set by merge_distributed_state(): compute() then runs on every rank and may agree on its class-ID checks.
+        self._merged_across_ranks = False
 
     @property
     def has_updates(self) -> bool:
@@ -532,6 +537,7 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
             gathered = all_gather(local_cpu)
             setattr(self, attr, [item for rank_items in gathered for item in rank_items])
         self._update_count = max(getattr(self, "_update_count", 0), 1)
+        self._merged_across_ranks = True
 
     def compute(self) -> dict[str, Tensor]:
         """Return aggregate and compact per-class COCO metrics from one evaluator per IoU type.
@@ -541,12 +547,17 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
 
         Raises:
             RuntimeError: If the installed backend no longer exposes the evaluator arrays required for one-pass
-                reduction.
+                reduction, or if the class IDs are invalid or change during evaluation (see :meth:`_check_classes`).
         """
         classes = self._observed_classes()
+        snapshot = list(classes)
+        self._check_classes(classes, snapshot, "observed")
         logger.debug("Computing one-pass COCO metrics for %d classes and IoU types %s.", len(classes), self.iou_type)
         if isinstance(self._coco_backend, _VernierBackend):
-            return {**self._vernier_results(classes), "classes": torch.tensor(classes, dtype=torch.int32)}
+            result = self._vernier_results(classes)
+            self._check_classes(classes, snapshot, "after vernier")
+            self._merged_across_ranks = False
+            return {**result, "classes": torch.tensor(classes, dtype=torch.int32)}
         coco_preds, coco_target, prediction_dataset = self._coco_datasets(classes)
 
         result: dict[str, Tensor] = {}
@@ -587,8 +598,71 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
             )
             result.update(self._reduce_per_class(getattr(coco_eval, "eval", None), prefix, classes))
 
+        self._check_classes(classes, snapshot, f"after {type(self._coco_backend).__name__}")
+        self._merged_across_ranks = False
         result["classes"] = torch.tensor(classes, dtype=torch.int32)
         return result
+
+    def _check_classes(self, classes: list[int], snapshot: list[int], stage: str) -> None:
+        """Fail on every rank at once if the class IDs are not int32 or differ from ``snapshot``.
+
+        Diagnoses an intermittent multi-node failure where one rank's ``torch.tensor(classes, dtype=torch.int32)``
+        overflowed while the others, holding byte-identical merged state, did not. On failure this rank logs the class
+        IDs, the snapshot taken right after :meth:`_observed_classes`, and a summary of the label states it was built
+        from. After :meth:`merge_distributed_state` every rank runs ``compute()``, so a ``MAX`` all-reduce makes the
+        ranks raise together instead of the healthy ones waiting out the NCCL timeout in their next collective.
+
+        Args:
+            classes: Class IDs passed to the evaluator.
+            snapshot: Copy of ``classes`` taken right after :meth:`_observed_classes`.
+            stage: Where the check runs, for the log message.
+
+        Raises:
+            RuntimeError: If the check fails on this or any other rank.
+        """
+        invalid = [c for c in classes if not isinstance(c, int) or not _INT32_MIN <= c <= _INT32_MAX]
+        failed = bool(invalid) or classes != snapshot
+        if failed:
+            logger.error(
+                "COCO class IDs invalid %s on rank %d: classes=%r snapshot=%r invalid=%r; %s",
+                stage,
+                get_rank(),
+                classes[:32],
+                snapshot[:32],
+                invalid[:8],
+                "; ".join(self._label_state_summary(name) for name in ("detection_labels", "groundtruth_labels")),
+            )
+        any_failed = failed
+        if self._merged_across_ranks and is_dist_avail_and_initialized() and get_world_size() > 1:
+            device = torch.device("cuda") if dist.get_backend() == "nccl" else torch.device("cpu")
+            flag = torch.tensor([int(failed)], dtype=torch.int64, device=device)
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            any_failed = bool(flag.item())
+        if any_failed:
+            self._merged_across_ranks = False
+            raise RuntimeError(f"COCO class IDs invalid {stage} on at least one rank (this rank: {failed}); see log")
+
+    def _label_state_summary(self, name: str) -> str:
+        """Describe one label list state: tensor count, dtypes, value range and the first out-of-int32 tensors.
+
+        Args:
+            name: ``"detection_labels"`` or ``"groundtruth_labels"``.
+
+        Returns:
+            One-line summary for the class-ID failure log.
+        """
+        tensors = getattr(self, name)
+        if not tensors:
+            return f"{name}: empty"
+        dtypes = sorted({str(t.dtype) for t in tensors})
+        flat = torch.cat([t.reshape(-1).to(torch.float64) for t in tensors])
+        bad = [
+            (index, t.reshape(-1)[:8].tolist())
+            for index, t in enumerate(tensors)
+            if t.numel() and not bool(((t >= _INT32_MIN) & (t <= _INT32_MAX)).all())
+        ][:4]
+        value_range = (flat.min().item(), flat.max().item()) if flat.numel() else None
+        return f"{name}: n={len(tensors)} dtypes={dtypes} range={value_range} bad={bad}"
 
     def _vernier_results(self, classes: list[int]) -> dict[str, Tensor]:
         """Evaluate on vernier's native grid, one per IoU type, keyed for TorchMetrics.

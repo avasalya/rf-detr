@@ -1920,3 +1920,71 @@ def test_autocast_dtypes_survive_the_round_trip_to_vernier(dtype: torch.dtype) -
         if key == "classes":
             continue
         assert torch.equal(result[key], reference[key]), key
+
+
+def _one_box_metric(label: int, backend: str = "faster_coco_eval") -> OnePassCocoMeanAveragePrecision:
+    """Build a metric holding one matching prediction/target pair of class *label*.
+
+    Examples:
+        >>> _one_box_metric(1).detection_labels
+        [tensor([1])]
+    """
+    metric = OnePassCocoMeanAveragePrecision(backend=backend)
+    box = torch.tensor([[0.0, 0.0, 10.0, 10.0]])
+    metric.update(
+        [{"boxes": box, "scores": torch.tensor([0.9]), "labels": torch.tensor([label])}],
+        [{"boxes": box, "labels": torch.tensor([label])}],
+    )
+    return metric
+
+
+class TestClassIdCheck:
+    """compute() refuses class IDs outside int32 or changed during evaluation, logging what it saw."""
+
+    def test_valid_classes_compute(self) -> None:
+        """A normal run passes the check and returns its class IDs."""
+        result = _one_box_metric(1).compute()
+
+        assert result["classes"].tolist() == [1]
+
+    def test_out_of_int32_label_raises_and_logs_state(self) -> None:
+        """A label beyond int32 fails at the observed stage with the label-state summary in the log."""
+        metric = _one_box_metric(1)
+        metric.detection_labels[0] = torch.tensor([2**40])
+
+        with (
+            patch("rfdetr.training.coco_map.logger") as mock_logger,
+            pytest.raises(RuntimeError, match="invalid observed"),
+        ):
+            metric.compute()
+
+        assert "detection_labels: n=1 dtypes=['torch.int64']" in mock_logger.error.call_args.args[-1]
+
+    def test_classes_changed_by_evaluator_raise(self) -> None:
+        """An evaluator that mutates the class list it was handed fails the post-evaluation stage."""
+        metric = _one_box_metric(1)
+        original = metric._reduce_per_class
+
+        def mutate(evaluation: Any, prefix: str, classes: list[int]) -> dict[str, torch.Tensor]:
+            classes[0] = 2**40
+            return original(evaluation, prefix, classes)
+
+        with patch.object(metric, "_reduce_per_class", side_effect=mutate), pytest.raises(RuntimeError, match="after"):
+            metric.compute()
+
+    def test_ranks_agree_on_failure(self) -> None:
+        """After a merge, a healthy rank raises too when another rank's check failed (all-reduce MAX)."""
+        metric = _one_box_metric(1)
+        metric._merged_across_ranks = True
+
+        def other_rank_failed(flag: torch.Tensor, op: Any) -> None:
+            flag.fill_(1)
+
+        with (
+            patch("rfdetr.training.coco_map.is_dist_avail_and_initialized", return_value=True),
+            patch("rfdetr.training.coco_map.get_world_size", return_value=2),
+            patch("rfdetr.training.coco_map.dist.get_backend", return_value="gloo"),
+            patch("rfdetr.training.coco_map.dist.all_reduce", side_effect=other_rank_failed),
+            pytest.raises(RuntimeError, match=r"this rank: False"),
+        ):
+            metric.compute()
