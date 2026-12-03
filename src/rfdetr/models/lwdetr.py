@@ -1061,6 +1061,7 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         positional_encoding_size=args.positional_encoding_size,
         dual_projector=args.dual_projector,
         cross_attn_projector_scale=getattr(args, "cross_attn_projector_scale", None),
+        load_encoder_weights=getattr(args, "load_encoder_weights", False),
     )
     if args.encoder_only:
         return backbone[0].encoder, None, None

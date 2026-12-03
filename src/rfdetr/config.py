@@ -27,7 +27,16 @@ from pydantic_core import PydanticUndefined
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler, ReduceLROnPlateau
 
-EncoderName: TypeAlias = Literal["dinov2_windowed_small", "dinov2_windowed_base", "dinov2_registers_windowed_small"]
+EncoderName: TypeAlias = Literal[
+    "dinov2_windowed_small",
+    "dinov2_windowed_base",
+    "dinov2_registers_windowed_small",
+    # DINOv3 ConvNeXt (COMET3D): out_feature_indexes are stage indices; patch_size * num_windows must be a multiple of 32.
+    "dinov3_convnext_tiny",
+    "dinov3_convnext_small",
+    "dinov3_convnext_base",
+    "dinov3_convnext_large",
+]
 #: Dataset layout selectable via ``TrainConfig.dataset_file``. The builder registry that resolves each name lives
 #: in ``rfdetr.datasets``; this alias is the single typed source of the accepted names.
 DatasetFile: TypeAlias = Literal["coco", "o365", "roboflow", "yolo", "webdataset"]
@@ -772,6 +781,9 @@ class ModelConfig(BaseConfig):
     mask_downsample_ratio: int = 4
     backbone_lora: bool = False
     freeze_encoder: bool = False
+    # DINOv3 ConvNeXt only: load the encoder's own hub weights even when pretrain_weights is set. Needed to warm-start
+    # from a checkpoint with another backbone (its encoder and projector weights are dropped at load time).
+    load_encoder_weights: bool = False
     license: str = "Apache-2.0"
     model_name: str | None = Field(
         default=None,
@@ -782,6 +794,20 @@ class ModelConfig(BaseConfig):
             "without inspecting ``pretrain_weights``."
         ),
     )
+
+    @model_validator(mode="after")
+    def _check_convnext_divisor(self) -> "ModelConfig":
+        """Require input padding to a multiple of 32 for DINOv3 ConvNeXt encoders (stride of their last stage).
+
+        RF-DETR pads every batch and picks multi-scale sizes as multiples of ``patch_size * num_windows``.
+        """
+        block = self.patch_size * self.num_windows
+        if self.encoder.startswith("dinov3_convnext_") and block % 32:
+            raise ValueError(
+                f"DINOv3 ConvNeXt needs patch_size * num_windows to be a multiple of 32, got {block} "
+                f"(patch_size={self.patch_size}, num_windows={self.num_windows}). Use patch_size=32, num_windows=1."
+            )
+        return self
 
     @model_validator(mode="after")
     def _sync_pe_with_resolution(self) -> "ModelConfig":

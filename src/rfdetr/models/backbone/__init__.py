@@ -87,6 +87,7 @@ def build_backbone(
     positional_encoding_size: int,
     dual_projector: bool = False,
     cross_attn_projector_scale: list[Any] | None = None,
+    load_encoder_weights: bool = False,
 ) -> Joiner:
     """
     Useful args:
@@ -119,6 +120,7 @@ def build_backbone(
         positional_encoding_size=positional_encoding_size,
         dual_projector=dual_projector,
         cross_attn_projector_scale=cross_attn_projector_scale,
+        load_encoder_weights=load_encoder_weights,
     )
 
     model = Joiner(backbone, position_embedding_module)

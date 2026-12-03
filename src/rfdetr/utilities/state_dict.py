@@ -1,4 +1,9 @@
 # ------------------------------------------------------------------------
+# COMET3D: modified for the DINOv3 ConvNeXt backbone (warm start across backbones)
+# Copyright (c) 2026 Ashesh Vasalya (avasalya, asheshvasalya@gmail.com). All Rights Reserved.
+# Adapted from RF-DETR (original notice below). Licensed under the Apache License, Version 2.0
+# ------------------------------------------------------------------------
+# ------------------------------------------------------------------------
 # RF-DETR
 # Copyright (c) 2025 Roboflow. All Rights Reserved.
 # Licensed under the Apache License, Version 2.0 [see LICENSE for details]
@@ -282,7 +287,9 @@ def remap_projector_to_cross_attn(state_dict: dict[str, Any], model: object) -> 
     return state_dict
 
 
-def validate_checkpoint_compatibility(checkpoint: dict[str, Any], model_args: Any) -> None:
+def validate_checkpoint_compatibility(
+    checkpoint: dict[str, Any], model_args: Any, check_patch_size: bool = True
+) -> None:
     """Validate that a checkpoint is compatible with the model configuration.
 
     Checks for mismatches in ``segmentation_head`` and ``patch_size`` between the checkpoint's saved training arguments
@@ -298,6 +305,8 @@ def validate_checkpoint_compatibility(checkpoint: dict[str, Any], model_args: An
             ``"args"`` key with training namespace attributes or a plain dict.
         model_args: Namespace (e.g. ``types.SimpleNamespace``) with at least
             ``segmentation_head`` and ``patch_size`` attributes describing the current model.
+        check_patch_size: Compare patch sizes. False when the checkpoint's backbone was dropped because it is another
+            encoder family (its patch size then says nothing about the model).
 
     Raises:
         ValueError: If ``segmentation_head`` or ``patch_size`` in the checkpoint
@@ -366,7 +375,7 @@ def validate_checkpoint_compatibility(checkpoint: dict[str, Any], model_args: An
     if _ckpt_args is not None:
         _ckpt_patch_size_from_args = _ckpt_args_get(_ckpt_args, "patch_size")
 
-    if _ckpt_patch_size_from_args is None:
+    if _ckpt_patch_size_from_args is None and check_patch_size:
         _patch_proj_key = "backbone.0.encoder.encoder.embeddings.patch_embeddings.projection.weight"
         _ckpt_proj_w = checkpoint.get("model", {}).get(_patch_proj_key)
         _ckpt_proj_shape = getattr(_ckpt_proj_w, "shape", None)
@@ -400,7 +409,12 @@ def validate_checkpoint_compatibility(checkpoint: dict[str, Any], model_args: An
 
     ckpt_patch_size: int | None = _ckpt_args_get(ckpt_args, "patch_size")
     model_patch_size: int | None = getattr(model_args, "patch_size", None)
-    if ckpt_patch_size is not None and model_patch_size is not None and ckpt_patch_size != model_patch_size:
+    if (
+        check_patch_size
+        and ckpt_patch_size is not None
+        and model_patch_size is not None
+        and ckpt_patch_size != model_patch_size
+    ):
         _raise_patch_size_mismatch(ckpt_patch_size, model_patch_size)
 
     ckpt_keypoint_head: bool | None = _ckpt_args_get(ckpt_args, "use_grouppose_keypoints")
