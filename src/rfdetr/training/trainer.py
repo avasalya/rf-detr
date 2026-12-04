@@ -450,8 +450,10 @@ def _append_training_callbacks(
         )
     )
 
-    # flat_cosine + plateau: scale the LR curve down when the best-model metric stalls.
-    if isinstance(tc.lr_scheduler, str) and tc.lr_scheduler.strip().lower() in ("flat_cosine", "adaptive"):
+    # flat_cosine / adaptive + plateau: scale the LR curve down when the best-model metric stalls;
+    # rewarm_cosine + plateau: re-warm once it stalls.
+    plateau_presets = ("flat_cosine", "adaptive", "rewarm_cosine")
+    if isinstance(tc.lr_scheduler, str) and tc.lr_scheduler.strip().lower() in plateau_presets:
         kwargs = tc.lr_scheduler_kwargs
         patience = int(kwargs.get("plateau_patience", 0))
         if patience > 0:

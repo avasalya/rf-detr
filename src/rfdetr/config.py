@@ -522,7 +522,7 @@ def _desugar_optimizer_callable(
     return f"{module}.{qualname}", extracted_kwargs, None
 
 
-_MANAGED_SCHEDULER_PRESETS = {"step", "cosine", "flat_cosine", "adaptive"}
+_MANAGED_SCHEDULER_PRESETS = {"step", "cosine", "flat_cosine", "adaptive", "rewarm_cosine"}
 #: Default values used when managed step/cosine/flat_cosine scheduler kwargs are omitted.
 #: ``flat_cosine`` (DEIM/RTMO style): warmup, flat LR for ``flat_ratio`` of the run, cosine to ``min_factor``; with
 #: ``plateau_patience > 0`` the whole curve is also scaled by ``plateau_factor`` each time the best-model metric has
@@ -537,7 +537,15 @@ _MANAGED_SCHEDULER_DEFAULTS: dict[str, int | float] = {
     "plateau_min_delta": 0.001,
     "decay_half_life_epochs": 60.0,
     "plateau_transition_epochs": 3.0,
+    "rewarm_warmup_fraction": 0.01,
+    "max_rewarms": 1,
+    "rewarm_at_switch": False,
 }
+#: ``rewarm_cosine`` (continual-training recipe of Ibrahim et al. 2024 / Gupta et al. 2023): warmup, then cosine to
+#: ``min_factor`` exactly at the end of ``epochs``. On resume it continues from the checkpoint's LR (also after a
+#: changed ``epochs`` or a switch from another schedule); with ``rewarm_at_switch`` a switch instead re-warms linearly
+#: to the peak over ``rewarm_warmup_fraction`` of the remaining steps, then cosine to the end. With
+#: ``plateau_patience > 0`` a stall of the best-model metric triggers the same re-warm; ``max_rewarms`` caps both.
 #: ``adaptive`` (no fixed run length): smooth half-cosine warmup, then a slow continuous exponential decay
 #: (LR halves every ``decay_half_life_epochs``), and each stall of the best-model metric (``plateau_patience``
 #: validations without ``plateau_min_delta`` improvement) starts a smooth cosine transition of the LR scale by

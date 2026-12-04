@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Ashesh Vasalya (avasalya, asheshvasalya@gmail.com). All Rights Reserved.
 # Licensed under the Apache License, Version 2.0 [see LICENSE for details]
 # ------------------------------------------------------------------------
-"""Plateau-triggered LR decay for the managed ``adaptive`` (smooth) and ``flat_cosine`` schedules."""
+"""Plateau-triggered LR decay (``adaptive``, ``flat_cosine``) or re-warm (``rewarm_cosine``) of managed schedules."""
 
 from __future__ import annotations
 
@@ -22,8 +22,10 @@ class PlateauLRScaleCallback(Callback):
     """Lower the LR scale by ``factor`` after ``patience`` validations without improvement.
 
     ``adaptive``: the scale moves smoothly (half cosine over ``transition_epochs``). ``flat_cosine``: the multiplier
-    of the warmup → flat → cosine curve drops at once. Improvement means the monitored value rose by more than
-    ``min_delta`` over the best seen so far. Validations where the metric is absent (``eval_interval``) are skipped.
+    of the warmup → flat → cosine curve drops at once. ``rewarm_cosine``: the LR is re-warmed to its peak and
+    cosine-decayed to the end of the run (while re-warms are left). Improvement means the monitored value rose by
+    more than ``min_delta`` over the best seen so far. Validations where the metric is absent (``eval_interval``)
+    are skipped.
 
     Args:
         monitor: Metric key in ``trainer.callback_metrics`` (higher is better).
@@ -58,13 +60,17 @@ class PlateauLRScaleCallback(Callback):
         self.wait = 0
 
     def _lambdas(self, trainer: pl.Trainer) -> list[tuple[Any, Any]]:
-        from rfdetr.training.module_model import AdaptiveDecayLambda, FlatCosineLambda
+        """Distinct managed LR lambdas (``LambdaLR`` repeats one lambda object per parameter group)."""
+        from rfdetr.training.module_model import AdaptiveDecayLambda, FlatCosineLambda, RewarmCosineLambda
 
         found = []
+        seen: set[int] = set()
         for config in trainer.lr_scheduler_configs:
             for lr_lambda in getattr(config.scheduler, "lr_lambdas", []):
-                if isinstance(lr_lambda, (FlatCosineLambda, AdaptiveDecayLambda)):
-                    found.append((config.scheduler, lr_lambda))
+                if isinstance(lr_lambda, (FlatCosineLambda, AdaptiveDecayLambda, RewarmCosineLambda)):
+                    if id(lr_lambda) not in seen:
+                        seen.add(id(lr_lambda))
+                        found.append((config.scheduler, lr_lambda))
         return found
 
     def on_validation_end(self, trainer: pl.Trainer, pl_module: pl.LightningModule) -> None:
@@ -83,9 +89,22 @@ class PlateauLRScaleCallback(Callback):
         if self.wait < self.patience:
             return
         self.wait = 0
-        from rfdetr.training.module_model import AdaptiveDecayLambda
+        from rfdetr.training.module_model import AdaptiveDecayLambda, RewarmCosineLambda
 
         for scheduler, lr_lambda in self._lambdas(trainer):
+            if isinstance(lr_lambda, RewarmCosineLambda):
+                step = int(scheduler.last_epoch)
+                if not lr_lambda.can_rewarm(step):
+                    continue
+                before = lr_lambda(step)
+                lr_lambda.rewarm(step)
+                logger.info(
+                    "%s has not improved for %d validations (best %.4f): re-warming LR factor %.4g -> 1 over %d steps, "
+                    "then cosine to %.4g at step %d (re-warm %d/%d)",
+                    self.monitor, self.patience, self.best, before, lr_lambda.decay_step - step,
+                    lr_lambda.min_factor, lr_lambda.total_steps, lr_lambda.rewarms, lr_lambda.max_rewarms,
+                )
+                continue
             if isinstance(lr_lambda, AdaptiveDecayLambda):
                 step = int(scheduler.last_epoch)
                 before = lr_lambda.scale(step)
