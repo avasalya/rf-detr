@@ -1945,7 +1945,8 @@ class TestClassIdCheck:
         """A normal run passes the check and returns its class IDs."""
         result = _one_box_metric(1).compute()
 
-        assert result["classes"].tolist() == [1]
+        # TorchMetrics squeezes one-element results to 0-d.
+        assert result["classes"].reshape(-1).tolist() == [1]
 
     def test_out_of_int32_label_raises_and_logs_state(self) -> None:
         """A label beyond int32 fails at the observed stage with the label-state summary in the log."""

@@ -604,7 +604,7 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
         return result
 
     def _check_classes(self, classes: list[int], snapshot: list[int], stage: str) -> None:
-        """Fail on every rank at once if the class IDs are not int32 or differ from ``snapshot``.
+        """Fail on every rank at once if the class IDs are outside the int32 range or differ from ``snapshot``.
 
         Diagnoses an intermittent multi-node failure where one rank's ``torch.tensor(classes, dtype=torch.int32)``
         overflowed while the others, holding byte-identical merged state, did not. On failure this rank logs the class
@@ -620,7 +620,9 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
         Raises:
             RuntimeError: If the check fails on this or any other rank.
         """
-        invalid = [c for c in classes if not isinstance(c, int) or not _INT32_MIN <= c <= _INT32_MAX]
+        # Range only: float labels are valid here (whole values are accepted, fractional ones are rejected by the
+        # backend's own "must be integral" check); NaN fails the comparison and counts as invalid.
+        invalid = [c for c in classes if not _INT32_MIN <= c <= _INT32_MAX]
         failed = bool(invalid) or classes != snapshot
         if failed:
             logger.error(
