@@ -451,8 +451,8 @@ def _append_training_callbacks(
     )
 
     # flat_cosine / adaptive + plateau: scale the LR curve down when the best-model metric stalls;
-    # rewarm_cosine + plateau: re-warm once it stalls.
-    plateau_presets = ("flat_cosine", "adaptive", "rewarm_cosine")
+    # plateau_swa + plateau: cut the LR on a stall, switch to SWA cycles at the floor, stop when SWA stalls.
+    plateau_presets = ("flat_cosine", "adaptive", "plateau_swa")
     if isinstance(tc.lr_scheduler, str) and tc.lr_scheduler.strip().lower() in plateau_presets:
         kwargs = tc.lr_scheduler_kwargs
         patience = int(kwargs.get("plateau_patience", 0))
@@ -465,6 +465,7 @@ def _append_training_callbacks(
                     min_scale=float(kwargs.get("plateau_min_scale", 0.01)),
                     min_delta=float(kwargs.get("plateau_min_delta", 0.001)),
                     transition_epochs=float(kwargs.get("plateau_transition_epochs", 3.0)),
+                    swa_min_cycles=int(kwargs.get("swa_min_cycles", 12)),
                 )
             )
 

@@ -53,6 +53,7 @@ from rfdetr.training.param_groups import (
     regroup_unmerged_optimizer_state,
     regroup_unmerged_scheduler_kwargs,
 )
+from rfdetr.training.plateau_swa import PlateauSWALambda, PlateauSWALR
 from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
@@ -394,145 +395,6 @@ class AdaptiveDecayLambda:
         return max(self.min_factor, decay * self.scale(current_step))
 
 
-class RewarmCosineLambda:
-    """LR factor for ``lr_scheduler: rewarm_cosine``: continue a run to a fixed end, optionally re-warmed.
-
-    Continual-training recipe of Ibrahim et al. 2024 ("Simple and Scalable Strategies to Continually Pre-train
-    Large Language Models", TMLR) and Gupta et al. 2023 ("Continual Pre-Training of Large Language Models: How to
-    (re)warm your model?"): a decayed model keeps learning only after its LR is re-warmed, linearly over 1 % of the
-    remaining steps to the original peak (factor 1), then cosine-decayed so the floor is reached exactly at the end
-    of the budget. Without a re-warm the curve is a cosine from the current factor to the floor (no LR jump).
-
-    The curve is linear from ``(anchor_step, anchor_factor)`` to ``(decay_step, decay_factor)``, then cosine to
-    ``(total_steps, min_factor)``, then ``min_factor``. A fresh run is warmup + cosine. On resume
-    :class:`RewarmCosineLR` calls :meth:`resume`, so a changed ``epochs`` (budget) or a switch from another schedule
-    continues from the LR the checkpoint stopped at. :meth:`rewarm` is also called by
-    :class:`~rfdetr.training.callbacks.lr_plateau.PlateauLRScaleCallback` when the monitored metric stalls.
-
-    Args:
-        warmup_steps: Warmup of a fresh run.
-        total_steps: Step at which the floor is reached (end of ``epochs``).
-        min_factor: Floor.
-        rewarm_warmup_fraction: Re-warm length as a fraction of the remaining steps.
-        max_rewarms: Re-warms allowed over the run (stall-triggered and at a schedule switch).
-        rewarm_at_switch: Re-warm when resuming from a checkpoint trained with another schedule.
-
-    Examples:
-        >>> f = RewarmCosineLambda(10, 110, 0.0, 0.1, 1, False)
-        >>> f(5), f(10), round(f(60), 3), f(110)
-        (0.5, 1.0, 0.5, 0.0)
-        >>> f.anneal_from(60, 0.4); round(f(85), 3)
-        0.2
-        >>> f.rewarm(60); f(65), f(80) < 1.0
-        (1.0, True)
-    """
-
-    def __init__(
-        self,
-        warmup_steps: int,
-        total_steps: int,
-        min_factor: float,
-        rewarm_warmup_fraction: float,
-        max_rewarms: int,
-        rewarm_at_switch: bool,
-    ) -> None:
-        self.total_steps = int(total_steps)
-        self.min_factor = float(min_factor)
-        self.rewarm_warmup_fraction = float(rewarm_warmup_fraction)
-        self.max_rewarms = int(max_rewarms)
-        self.rewarm_at_switch = bool(rewarm_at_switch)
-        self.anchor_step = 0
-        self.anchor_factor = 0.0
-        self.decay_step = int(warmup_steps)
-        self.decay_factor = 1.0
-        self.rewarms = 0
-
-    def __call__(self, current_step: int) -> float:
-        if current_step < self.decay_step:
-            progress = max(0.0, (current_step - self.anchor_step) / max(1, self.decay_step - self.anchor_step))
-            return self.anchor_factor + (self.decay_factor - self.anchor_factor) * progress
-        if current_step >= self.total_steps:
-            return self.min_factor
-        progress = (current_step - self.decay_step) / max(1, self.total_steps - self.decay_step)
-        return self.min_factor + (self.decay_factor - self.min_factor) * 0.5 * (1 + math.cos(math.pi * progress))
-
-    def anneal_from(self, step: int, factor: float) -> None:
-        """Cosine from ``factor`` at ``step`` to the floor at ``total_steps``."""
-        self.anchor_step = self.decay_step = int(step)
-        self.anchor_factor = self.decay_factor = float(factor)
-
-    def rewarm_steps(self, step: int) -> int:
-        """Re-warm length from ``step``: ``rewarm_warmup_fraction`` of the remaining steps (at least 1)."""
-        return max(1, round(self.rewarm_warmup_fraction * (self.total_steps - step)))
-
-    def can_rewarm(self, step: int) -> bool:
-        """Whether a re-warm is still allowed and fits before ``total_steps``."""
-        return self.rewarms < self.max_rewarms and step + self.rewarm_steps(step) < self.total_steps
-
-    def rewarm(self, step: int, factor: float | None = None) -> None:
-        """Ramp linearly from ``factor`` (default: the current factor) to 1, then cosine to the floor at the end."""
-        self.anchor_step = int(step)
-        self.anchor_factor = self(step) if factor is None else float(factor)
-        self.decay_step = int(step) + self.rewarm_steps(step)
-        self.decay_factor = 1.0
-        self.rewarms += 1
-
-    def resume(self, stored: dict[str, Any] | None, step: int, factor: float) -> None:
-        """Continue from a checkpoint stopped at ``step`` with LR factor ``factor``.
-
-        Args:
-            stored: The checkpoint's saved state of its LR lambda (``None`` for a plain function).
-            step: Scheduler step of the checkpoint.
-            factor: LR factor the checkpoint applied at ``step``.
-        """
-        if stored is not None and "decay_step" in stored:
-            self.rewarms = int(stored["rewarms"])
-            same_end = int(stored["total_steps"]) == self.total_steps and float(stored["min_factor"]) == self.min_factor
-            if same_end or step < int(stored["decay_step"]):
-                # Same budget: the identical curve. Inside a re-warm: finish it, then decay to the (new) end.
-                self.anchor_step, self.decay_step = int(stored["anchor_step"]), int(stored["decay_step"])
-                self.anchor_factor, self.decay_factor = float(stored["anchor_factor"]), float(stored["decay_factor"])
-                return
-            self.anneal_from(step, factor)
-            return
-        if self.rewarm_at_switch and self.can_rewarm(step):
-            self.rewarm(step, factor)
-        else:
-            self.anneal_from(step, factor)
-
-
-class RewarmCosineLR(torch.optim.lr_scheduler.LambdaLR):
-    """``LambdaLR`` that resumes :class:`RewarmCosineLambda` through :meth:`RewarmCosineLambda.resume`.
-
-    ``LambdaLR.load_state_dict`` would copy the checkpoint's lambda attributes over the new ones, so a changed budget
-    or a switch from another schedule (e.g. ``adaptive``) would be silently ignored. Here only the step, base LRs and
-    last LRs are restored, and the lambda re-anchors at the LR the checkpoint stopped at.
-    """
-
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        """Restore step / LRs, then let each distinct lambda continue from the checkpoint's last LR factor."""
-        state = dict(state_dict)
-        stored = list(state.pop("lr_lambdas", None) or [])
-        state["lr_lambdas"] = [None] * len(self.lr_lambdas)
-        super().load_state_dict(state)
-        seen: set[int] = set()
-        for index, lr_lambda in enumerate(self.lr_lambdas):
-            if id(lr_lambda) in seen or not isinstance(lr_lambda, RewarmCosineLambda):
-                continue
-            seen.add(id(lr_lambda))
-            base = float(self.base_lrs[index])
-            factor = float(self._last_lr[index]) / base if base > 0 else 0.0
-            lr_lambda.resume(stored[index] if index < len(stored) else None, int(self.last_epoch), factor)
-            logger.info(
-                "rewarm_cosine resume at step %d (LR factor %.4g): %s to factor %.4g at step %d, then cosine to %.4g "
-                "at step %d (re-warms used %d/%d)",
-                self.last_epoch, factor,
-                "re-warm" if lr_lambda.decay_step > lr_lambda.anchor_step else "continue",
-                lr_lambda.decay_factor, lr_lambda.decay_step, lr_lambda.min_factor, lr_lambda.total_steps,
-                lr_lambda.rewarms, lr_lambda.max_rewarms,
-            )
-
-
 def _build_managed_scheduler(
     optimizer: torch.optim.Optimizer,
     train_config: TrainConfig,
@@ -574,18 +436,14 @@ def _build_managed_scheduler(
                 min_factor=min_factor,
             ),
         )
-    if preset == "rewarm_cosine":
-        return RewarmCosineLR(
+    if preset == "plateau_swa":
+        return PlateauSWALR(
             optimizer,
-            lr_lambda=RewarmCosineLambda(
+            lr_lambda=PlateauSWALambda(
                 warmup_steps=warmup_steps,
-                total_steps=total_steps,
+                cycle_steps=steps_per_epoch,
                 min_factor=min_factor,
-                rewarm_warmup_fraction=float(
-                    kwargs.get("rewarm_warmup_fraction", _MANAGED_SCHEDULER_DEFAULTS["rewarm_warmup_fraction"])
-                ),
-                max_rewarms=int(kwargs.get("max_rewarms", _MANAGED_SCHEDULER_DEFAULTS["max_rewarms"])),
-                rewarm_at_switch=bool(kwargs.get("rewarm_at_switch", _MANAGED_SCHEDULER_DEFAULTS["rewarm_at_switch"])),
+                swa_at_switch=bool(kwargs.get("swa_at_switch", _MANAGED_SCHEDULER_DEFAULTS["swa_at_switch"])),
             ),
         )
     if preset == "flat_cosine":

@@ -19,6 +19,8 @@ from torch.optim import Optimizer
 from torch.optim.swa_utils import AveragedModel
 from torch.utils.hooks import RemovableHandle
 
+from rfdetr.training.plateau_swa import find_plateau_swa
+
 if TYPE_CHECKING:
     from rfdetr.training.module_model import RFDETRModelModule
 
@@ -37,6 +39,11 @@ class RFDETREMACallback(Callback):
             ``TrainConfig.ema_tau``.
         use_buffers: Whether buffers are averaged in addition to parameters.
         update_interval_steps: Update EMA every N optimizer steps.
+
+    Under ``lr_scheduler: plateau_swa`` (see :mod:`rfdetr.training.plateau_swa`) the averaged model switches from
+    EMA to SWA once the schedule enters its SWA phase: per-step EMA updates stop, and the weights at the end of each
+    LR cycle enter an equal-weight running mean (the first cycle end replaces the EMA weights). Validation, best
+    checkpoints and the final weights then use that SWA average.
 
     Attributes:
         suppress_test_swap: When ``True`` the test-epoch hooks skip the EMA weight swap.  Set (and restored) by
@@ -66,6 +73,8 @@ class RFDETREMACallback(Callback):
         self._pending_average_state_dict: dict[str, Any] | None = None
         self._xla_optimizer_hook: RemovableHandle | None = None
         self._fused_optimizer: Any | None = None
+        self._swa_count = 0
+        self._swa_last_step = -1
 
     # Retained as the per-tensor fallback for non-floating-point groups (see
     # _multi_avg_fn) — no longer the registered AveragedModel avg_fn.
@@ -311,6 +320,12 @@ class RFDETREMACallback(Callback):
             self._latest_update_step = trainer.global_step
         self._restore_pending_average_state(pl_module)
         self._attach_fused_optimizer(trainer)
+        bypasses_callback_update = self._fused_optimizer is not None or pl_module.device.type == "xla"
+        if find_plateau_swa(trainer) is not None and bypasses_callback_update:
+            raise RuntimeError(
+                "lr_scheduler='plateau_swa' averages weights in RFDETREMACallback.on_train_batch_end, which the "
+                "combined AdamW + EMA optimizer and XLA bypass; use fused_optimizer=False on a CUDA/CPU device."
+            )
         if pl_module.device.type == "xla":
             self._register_xla_optimizer_hook(trainer, pl_module)
 
@@ -411,9 +426,19 @@ class RFDETREMACallback(Callback):
         batch: Any,
         batch_idx: int,
     ) -> None:
-        """Update EMA after optimizer steps on eager accelerators."""
+        """Update EMA after optimizer steps on eager accelerators (in the ``plateau_swa`` SWA phase: SWA instead)."""
         if pl_module.device.type == "xla":
             return
+        plateau_swa = find_plateau_swa(trainer)
+        if plateau_swa is not None:
+            swa_lambda = plateau_swa[1]
+            # Completed optimizer steps; the scheduler's own counter lags by one here under automatic optimization.
+            step = int(trainer.global_step)
+            if swa_lambda.in_swa(step):
+                if swa_lambda.is_cycle_end(step) and step != self._swa_last_step:
+                    self._swa_average(pl_module)
+                    self._swa_last_step = step
+                return
         optimizer: Any = trainer.optimizers[0] if trainer.optimizers else None
         is_fused = self._fused_optimizer is not None and optimizer is self._fused_optimizer
         if is_fused and optimizer.fused_ema_applied:
@@ -424,6 +449,33 @@ class RFDETREMACallback(Callback):
         self._update_ema_for_step(pl_module, trainer.global_step)
         if is_fused and self._latest_update_step != previous_update_step and self._average_model is not None:
             optimizer.ema_update_step = int(self._average_model.n_averaged.item())
+
+    @torch.no_grad()
+    def _swa_average(self, pl_module: LightningModule) -> None:
+        """Add the live weights to the SWA average with equal weight (the first cycle end replaces the EMA weights).
+
+        Args:
+            pl_module: The ``RFDETRModelModule`` being trained.
+        """
+        if self._average_model is None:
+            return
+        averaged_module = self._average_model.module
+        if self._use_buffers:
+            averaged_tensors = [*averaged_module.parameters(), *averaged_module.buffers()]
+            live_tensors = [*pl_module.parameters(), *pl_module.buffers()]
+        else:
+            averaged_tensors = list(averaged_module.parameters())
+            live_tensors = list(pl_module.parameters())
+        if len(averaged_tensors) != len(live_tensors):
+            raise RuntimeError(f"SWA average has {len(averaged_tensors)} tensors, the model {len(live_tensors)}.")
+        weight = 1.0 / (self._swa_count + 1)
+        for averaged, live in zip(averaged_tensors, live_tensors):
+            value = live.detach().to(device=averaged.device, dtype=averaged.dtype)
+            if self._swa_count == 0 or not averaged.is_floating_point():
+                averaged.copy_(value)
+            else:
+                averaged.lerp_(value, weight)
+        self._swa_count += 1
 
     def on_test_epoch_start(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Evaluate tests using averaged EMA weights unless the swap is suppressed."""
@@ -461,6 +513,9 @@ class RFDETREMACallback(Callback):
         state: dict[str, Any] = {
             "latest_update_step": self._latest_update_step,
         }
+        if self._swa_count > 0:  # plateau_swa SWA phase; absent otherwise, so EMA-only checkpoints keep their format
+            state["swa_count"] = self._swa_count
+            state["swa_last_step"] = self._swa_last_step
         if self._average_model is not None:
             state["average_model_state_dict"] = self._without_extra_state(self._average_model.state_dict())
         return state
@@ -468,6 +523,8 @@ class RFDETREMACallback(Callback):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Restore callback state from checkpoints."""
         self._latest_update_step = state_dict.get("latest_update_step", 0)
+        self._swa_count = int(state_dict.get("swa_count", 0))
+        self._swa_last_step = int(state_dict.get("swa_last_step", -1))
         self._pending_average_state_dict = state_dict.get("average_model_state_dict")
 
     def get_ema_model_state_dict(self) -> dict[str, Tensor] | None:

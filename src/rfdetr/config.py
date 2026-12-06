@@ -522,7 +522,7 @@ def _desugar_optimizer_callable(
     return f"{module}.{qualname}", extracted_kwargs, None
 
 
-_MANAGED_SCHEDULER_PRESETS = {"step", "cosine", "flat_cosine", "adaptive", "rewarm_cosine"}
+_MANAGED_SCHEDULER_PRESETS = {"step", "cosine", "flat_cosine", "adaptive", "plateau_swa"}
 #: Default values used when managed step/cosine/flat_cosine scheduler kwargs are omitted.
 #: ``flat_cosine`` (DEIM/RTMO style): warmup, flat LR for ``flat_ratio`` of the run, cosine to ``min_factor``; with
 #: ``plateau_patience > 0`` the whole curve is also scaled by ``plateau_factor`` each time the best-model metric has
@@ -537,15 +537,16 @@ _MANAGED_SCHEDULER_DEFAULTS: dict[str, int | float] = {
     "plateau_min_delta": 0.001,
     "decay_half_life_epochs": 60.0,
     "plateau_transition_epochs": 3.0,
-    "rewarm_warmup_fraction": 0.01,
-    "max_rewarms": 1,
-    "rewarm_at_switch": False,
+    "swa_min_cycles": 12,
+    "swa_at_switch": False,
 }
-#: ``rewarm_cosine`` (continual-training recipe of Ibrahim et al. 2024 / Gupta et al. 2023): warmup, then cosine to
-#: ``min_factor`` exactly at the end of ``epochs``. On resume it continues from the checkpoint's LR (also after a
-#: changed ``epochs`` or a switch from another schedule); with ``rewarm_at_switch`` a switch instead re-warms linearly
-#: to the peak over ``rewarm_warmup_fraction`` of the remaining steps, then cosine to the end. With
-#: ``plateau_patience > 0`` a stall of the best-model metric triggers the same re-warm; ``max_rewarms`` caps both.
+#: ``plateau_swa`` (no fixed run length; see ``rfdetr.training.plateau_swa``): the LR stays constant while the
+#: best-model metric improves; after ``plateau_patience`` validations without a new best above ``plateau_min_delta``
+#: it is multiplied by ``plateau_factor`` (0.1 in He et al. 2016) down to ``min_factor``; stalled at that floor,
+#: training switches to SWA (Zhang et al. 2020, "SWA Object Detection"): one cosine LR cycle per epoch from the peak
+#: to ``min_factor``, the weights at each cycle end averaged and validated in place of the EMA. The run stops after
+#: at least ``swa_min_cycles`` cycles once the metric has not improved for ``plateau_patience`` validations.
+#: ``swa_at_switch`` starts SWA at once when resuming from a checkpoint trained with another schedule.
 #: ``adaptive`` (no fixed run length): smooth half-cosine warmup, then a slow continuous exponential decay
 #: (LR halves every ``decay_half_life_epochs``), and each stall of the best-model metric (``plateau_patience``
 #: validations without ``plateau_min_delta`` improvement) starts a smooth cosine transition of the LR scale by
@@ -1847,6 +1848,11 @@ class TrainConfig(BaseConfig):
                     f"lr_scheduler_kwargs for a managed preset ({self.lr_scheduler!r}) accepts only "
                     f"{{{allowed}}}; unknown key(s): {unknown_keys}."
                 )
+            if str(self.lr_scheduler).strip().lower() == "plateau_swa":
+                if not self.use_ema:
+                    raise ValueError("lr_scheduler='plateau_swa' needs use_ema=True: the SWA average is the EMA model.")
+                if int(self.lr_scheduler_kwargs.get("plateau_patience", 0)) <= 0:
+                    raise ValueError("lr_scheduler='plateau_swa' needs lr_scheduler_kwargs.plateau_patience > 0.")
         return self
 
     @model_validator(mode="before")
