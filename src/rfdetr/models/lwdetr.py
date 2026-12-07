@@ -49,6 +49,7 @@ from rfdetr.models.criterion import (  # noqa: F401 — backward compat
     sigmoid_focal_loss,
     sigmoid_varifocal_loss,
 )
+from rfdetr.models.heads.naf import NAF
 from rfdetr.models.heads.segmentation import SegmentationHead
 from rfdetr.models.matcher import build_matcher
 from rfdetr.models.math import MLP
@@ -138,6 +139,7 @@ class LWDETR(nn.Module):
         use_grouppose_keypoints: bool = False,
         num_keypoints_per_class: list[int] | None = None,
         grouppose_keypoint_dim_downscale: int = 1,
+        keypoint_naf: dict[str, Any] | None = None,
     ) -> None:
         """Initializes the model.
 
@@ -155,6 +157,16 @@ class LWDETR(nn.Module):
         self.num_queries = num_queries
         self.transformer = transformer
         hidden_dim = transformer.d_model
+        # ModelConfig.keypoint_naf: frozen NAF upsampler of the keypoint map; keypoint tokens >= start_index read it.
+        self.keypoint_naf: NAF | None = None
+        self.keypoint_naf_start = 0
+        if keypoint_naf:
+            self.keypoint_naf = NAF(
+                scale=int(keypoint_naf.get("scale", 3)),
+                weights=keypoint_naf.get("weights"),
+                guide_factor=int(keypoint_naf.get("guide_factor", 4)),
+            )
+            self.keypoint_naf_start = int(keypoint_naf.get("start_index", 0))
         self.class_embed = nn.Linear(hidden_dim, num_classes)
         self.bbox_embed = MLP(hidden_dim, hidden_dim, 4, 3)
         self.segmentation_head = segmentation_head
@@ -473,6 +485,23 @@ class LWDETR(nn.Module):
             class_boost = class_boost[..., :detection_num_classes]
         return class_boost
 
+    def _keypoint_fine_map(self, image: Tensor, cross_attn_srcs: list[Tensor] | None) -> Tensor | None:
+        """NAF-upsampled keypoint map ``[B, C, s * h, s * w]``, or ``None`` when ``keypoint_naf`` is off.
+
+        Args:
+            image: Normalized input batch ``[B, 3, H, W]``.
+            cross_attn_srcs: Feature maps of the second (keypoint) projector.
+
+        Returns:
+            The finer keypoint map, or ``None``.
+        """
+        if self.keypoint_naf is None:
+            return None
+        if cross_attn_srcs is None or len(cross_attn_srcs) != 1:
+            raise ValueError("keypoint_naf needs the second projector (dual_projector) with a single level")
+        fine: Tensor = self.keypoint_naf(image, cross_attn_srcs[0])
+        return fine
+
     def forward(self, samples: NestedTensor, targets: list[dict[str, Tensor]] | None = None) -> dict[str, Any]:
         """The forward expects a NestedTensor, which consists of:
 
@@ -528,6 +557,8 @@ class LWDETR(nn.Module):
             cross_attn_srcs=cross_attn_srcs,
             targets=targets if self.pose_stream_enabled else None,
             image_size=cast(tuple[int, int], tuple(samples.tensors.shape[-2:])),
+            kp_fine_src=self._keypoint_fine_map(samples.tensors, cross_attn_srcs),
+            kp_fine_start=self.keypoint_naf_start,
         )
         pose_out: dict[str, Any] | None = None
         if self.pose_stream_enabled:
@@ -872,6 +903,8 @@ class LWDETR(nn.Module):
             refpoint_embed_weight,
             query_feat_weight,
             cross_attn_srcs=cross_attn_srcs,
+            kp_fine_src=self._keypoint_fine_map(tensors, cross_attn_srcs),
+            kp_fine_start=self.keypoint_naf_start,
         )
         if self.pose_stream_enabled:
             return self._forward_export_detrpose_v2(transformer_outputs)
@@ -1095,6 +1128,7 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         use_grouppose_keypoints=getattr(args, "use_grouppose_keypoints", False),
         num_keypoints_per_class=getattr(args, "num_keypoints_per_class", []),
         grouppose_keypoint_dim_downscale=getattr(args, "grouppose_keypoint_dim_downscale", 1),
+        keypoint_naf=getattr(args, "keypoint_naf", None),
     )
     return model
 

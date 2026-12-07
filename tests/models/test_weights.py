@@ -1307,6 +1307,10 @@ class TestPartialLoadDetector:
                 id="legacy_checkpoint_missing_deterministic_keypoint_mask",
             ),
             pytest.param(
+                SimpleNamespace(missing_keys=["keypoint_naf.image_encoder.encoder.0.weight"], unexpected_keys=[]),
+                id="frozen_naf_upsampler_loads_its_own_weights",
+            ),
+            pytest.param(
                 SimpleNamespace(missing_keys=42, unexpected_keys=[]),
                 id="non_iterable_missing_keys",
             ),

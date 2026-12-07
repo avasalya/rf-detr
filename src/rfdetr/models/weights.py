@@ -212,6 +212,10 @@ def _warn_on_partial_load(incompatible: Any, pretrain_weights_path: str) -> None
     # keypoint schema (an empty mask for detection-only variants).
     missing: list[str] = []
     for key in _filter_intentional_keys(missing_keys):
+        if key.startswith("keypoint_naf."):
+            # The frozen NAF upsampler loads its own released weights (ModelConfig.keypoint_naf); a checkpoint
+            # trained without it has nothing to add.
+            continue
         if key == "_kp_active_mask" or key.endswith("._kp_active_mask"):
             # Keep the breadcrumb at debug level: harmless for detection-only variants, but a keypoint model
             # loading a mask-less checkpoint keeps its config-derived schema, and this is the only remaining trace.

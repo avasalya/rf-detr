@@ -24,7 +24,7 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Callable, Sequence
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -241,6 +241,18 @@ def _batched_group_layer_norm(x: Tensor, weight: Tensor, bias: Tensor, eps: floa
     return normalized * weight.view(view_shape) + bias.view(view_shape)
 
 
+class FineKeypointMemory(NamedTuple):
+    """Finer copy of the keypoint cross-attention map (``ModelConfig.keypoint_naf``).
+
+    Keypoint tokens ``start_index`` and above (per instance) read ``memory`` in place of the regular map.
+    """
+
+    memory: Tensor  # [B, H * W, C], before each layer's ``memory_in_proj``
+    shape_hw: tuple[int, int]
+    padding_mask: Tensor | None  # [B, H * W], True on padding
+    start_index: int
+
+
 class Transformer(nn.Module):
     """Transformer with optional GroupPose keypoint decoder stream support."""
 
@@ -288,8 +300,10 @@ class Transformer(nn.Module):
             raise ValueError(
                 f"keypoint_decoder must be 'grouppose', 'detrpose' or 'detrpose_v2', got {keypoint_decoder!r}"
             )
-        if keypoint_decoder in ("detrpose", "detrpose_v2") and use_grouppose_keypoints and not (
-            two_stage and bbox_reparam
+        if (
+            keypoint_decoder in ("detrpose", "detrpose_v2")
+            and use_grouppose_keypoints
+            and not (two_stage and bbox_reparam)
         ):
             raise ValueError(f"keypoint_decoder={keypoint_decoder!r} requires two_stage=True and bbox_reparam=True")
         self.keypoint_decoder = keypoint_decoder
@@ -488,7 +502,7 @@ class Transformer(nn.Module):
             overlap = overlap.gather(1, order[..., None].expand(-1, -1, dense)).gather(
                 2, order[:, None, :].expand(-1, dense, -1)
             )
-            suppressed = (overlap.triu(diagonal=1).amax(dim=1) > self.ddq_iou_threshold)  # by a higher-scored token
+            suppressed = overlap.triu(diagonal=1).amax(dim=1) > self.ddq_iou_threshold  # by a higher-scored token
             rank = torch.arange(dense, device=scores.device).expand_as(order)
             priority = rank + suppressed.long() * dense
             chosen = order.gather(1, priority.argsort(dim=1)[:, :keep_n])  # [B * G, keep_n] local indices
@@ -767,6 +781,8 @@ class Transformer(nn.Module):
         cross_attn_srcs: Sequence[Tensor] | None = None,
         targets: list[dict[str, Tensor]] | None = None,
         image_size: tuple[int, int] | None = None,
+        kp_fine_src: Tensor | None = None,
+        kp_fine_start: int = 0,
     ) -> tuple[Any, ...]:
         """Flatten the multi-scale features, run the two-stage query selection, then the decoder.
 
@@ -882,6 +898,18 @@ class Transformer(nn.Module):
                 ca_flatten.append(tensor.flatten(2).transpose(1, 2))
             # The dual-projector path uses the same MultiScaleProjector layout as memory above.
             cross_attn_memory = ca_flatten[0].contiguous() if len(ca_flatten) == 1 else torch.cat(ca_flatten, 1)
+
+        kp_fine: FineKeypointMemory | None = None
+        if kp_fine_src is not None:
+            if not (self.dual_projector_kp_only and cross_attn_srcs is not None and len(cross_attn_srcs) == 1):
+                raise ValueError("keypoint_naf needs dual_projector_kp_only with a single-level second projector")
+            fine_hw = (int(kp_fine_src.shape[-2]), int(kp_fine_src.shape[-1]))
+            fine_mask = None
+            if masks is not None and masks[0] is not None:
+                fine_mask = (
+                    F.interpolate(masks[0][:, None].float(), size=fine_hw, mode="nearest")[:, 0].bool().flatten(1)
+                )
+            kp_fine = FineKeypointMemory(kp_fine_src.flatten(2).transpose(1, 2), fine_hw, fine_mask, int(kp_fine_start))
 
         cls_ts = None
         if self.two_stage:
@@ -1089,6 +1117,7 @@ class Transformer(nn.Module):
                 tgt_keypoints=tgt_keypoints,
                 init_kp_ref_xy=init_kp_ref_xy,
                 kp_cross_attn_memory=kp_cross_attn_memory,
+                kp_fine=kp_fine,
                 pose_step=(
                     (lambda layer_id, output: self._pose_step(pose_state, layer_id, output))
                     if pose_state is not None
@@ -1322,6 +1351,7 @@ class TransformerDecoder(nn.Module):
         tgt_keypoints: Tensor | None = None,
         init_kp_ref_xy: Tensor | None = None,
         kp_cross_attn_memory: Tensor | None = None,
+        kp_fine: FineKeypointMemory | None = None,
         pose_step: Callable[[int, Tensor], Tensor] | None = None,
     ) -> Tensor | tuple[Tensor, ...]:
         assert refpoints_unsigmoid is not None
@@ -1423,6 +1453,7 @@ class TransformerDecoder(nn.Module):
                     keypoint_class_mask=self.keypoint_class_mask,
                     kp_cross_attn_memory=kp_cross_attn_memory,
                     kp_reference_points=kp_reference_points,
+                    kp_fine=kp_fine,
                 )
                 output, keypoint_tgt = layer_outputs
                 intermediate_keypoints.append(keypoint_tgt)
@@ -1432,7 +1463,9 @@ class TransformerDecoder(nn.Module):
                     if layer_id < self.num_layers - 1:
                         # Iterative refinement (DETRPose / DINO style): next layer's reference = this layer's
                         # prediction, detached so each layer's loss only trains its own delta.
-                        kp_delta = torch.nan_to_num(self._keypoint_head(keypoint_tgt)[..., :2], nan=0.0, posinf=0.0, neginf=0.0)
+                        kp_delta = torch.nan_to_num(
+                            self._keypoint_head(keypoint_tgt)[..., :2], nan=0.0, posinf=0.0, neginf=0.0
+                        )
                         kp_ref_offset = (kp_ref_offset + kp_delta).detach()
             else:
                 output = layer(
@@ -1657,7 +1690,9 @@ class TransformerDecoderLayer(nn.Module):
         """
         bs, num_queries, num_kp, kp_dim = keypoint_tgt.shape
         num_tokens = 1 + num_kp
-        inst_pos = self.inst_pos_in_proj(query_pos) if query_pos is not None else torch.zeros_like(keypoint_tgt[:, :, 0])
+        inst_pos = (
+            self.inst_pos_in_proj(query_pos) if query_pos is not None else torch.zeros_like(keypoint_tgt[:, :, 0])
+        )
         # Instance-path positional features are shared by every token of the instance.
         pos = keypoint_pos + inst_pos.unsqueeze(2)
         tokens = torch.cat([self.inst_in_proj(tgt).unsqueeze(2), keypoint_tgt], dim=2)  # [B, N, 1 + K, C]
@@ -1703,8 +1738,73 @@ class TransformerDecoderLayer(nn.Module):
         tokens = tokens + self.kp_dropout4(self.kp_linear3(self.kp_dropout2(self.activation(self.kp_linear1(tokens)))))
         tokens = self.kp_norm5(tokens)
 
-        tgt = self.kp_inst_norm(tgt + self.kp_inst_dropout(self.inst_out_proj(tokens[:, :, 0])) * self.instance_kp_layer_scale)
+        tgt = self.kp_inst_norm(
+            tgt + self.kp_inst_dropout(self.inst_out_proj(tokens[:, :, 0])) * self.instance_kp_layer_scale
+        )
         return tgt, tokens[:, :, 1:]
+
+    def _keypoint_read_with_fine(
+        self,
+        keypoint_query: Tensor,
+        reference_boxes: Tensor,
+        kp_memory: Tensor,
+        spatial_shapes: Tensor | None,
+        spatial_shapes_hw: list[tuple[int, int]] | None,
+        level_start_index: Tensor | None,
+        memory_key_padding_mask: Tensor | None,
+        kp_fine: FineKeypointMemory,
+    ) -> Tensor:
+        """Keypoint cross-attention where tokens ``kp_fine.start_index`` and above read the finer map.
+
+        The same attention module (same weights, same box-relative sampling points) reads both maps; only the map a
+        token samples changes.
+
+        Args:
+            keypoint_query: Keypoint queries with position ``[B, N, K, C]``.
+            reference_boxes: Reference boxes ``[B, N, K, L, 4]``.
+            kp_memory: Regular keypoint map ``[B, S, D]`` (before ``memory_in_proj``).
+            spatial_shapes: Per-level ``(H, W)`` of ``kp_memory``.
+            spatial_shapes_hw: The same as Python ints.
+            level_start_index: Per-level start offsets in ``kp_memory``.
+            memory_key_padding_mask: Padding mask of ``kp_memory``.
+            kp_fine: The finer map and the first token index that reads it.
+
+        Returns:
+            Attention output ``[B, N, K, C]``.
+        """
+        assert spatial_shapes is not None and level_start_index is not None
+        if spatial_shapes.shape[0] != 1:
+            raise ValueError("keypoint_naf supports a single-level keypoint map")
+        bs, num_queries, num_kp, kp_dim = keypoint_query.shape
+        start = kp_fine.start_index
+        if not 0 <= start < num_kp:
+            raise ValueError(f"keypoint_naf start_index {start} is outside the {num_kp} keypoint tokens")
+        fine_shapes = spatial_shapes.new_tensor([kp_fine.shape_hw])
+        reads = []
+        if start > 0:
+            reads.append(
+                self.kp_cross_attn(
+                    keypoint_query[:, :, :start].reshape(bs, num_queries * start, kp_dim),
+                    reference_boxes[:, :, :start].flatten(1, 2),
+                    self.memory_in_proj(kp_memory),
+                    spatial_shapes,
+                    level_start_index,
+                    memory_key_padding_mask,
+                    input_spatial_shapes_hw=spatial_shapes_hw,
+                ).view(bs, num_queries, start, kp_dim)
+            )
+        reads.append(
+            self.kp_cross_attn(
+                keypoint_query[:, :, start:].reshape(bs, num_queries * (num_kp - start), kp_dim),
+                reference_boxes[:, :, start:].flatten(1, 2),
+                self.memory_in_proj(kp_fine.memory.to(kp_memory.dtype)),
+                fine_shapes,
+                level_start_index,
+                kp_fine.padding_mask,
+                input_spatial_shapes_hw=[kp_fine.shape_hw],
+            ).view(bs, num_queries, num_kp - start, kp_dim)
+        )
+        return torch.cat(reads, dim=2)
 
     def forward_post(
         self,
@@ -1725,6 +1825,7 @@ class TransformerDecoderLayer(nn.Module):
         keypoint_class_mask: Tensor | None = None,  # [1 + K, 1 + K]
         kp_cross_attn_memory: Tensor | None = None,
         kp_reference_points: Tensor | None = None,  # detrpose: [B, N * (1 + K), L, 4]
+        kp_fine: FineKeypointMemory | None = None,
     ) -> Tensor | tuple[Tensor, ...]:
         bs, num_queries, _ = tgt.shape
 
@@ -1858,8 +1959,8 @@ class TransformerDecoderLayer(nn.Module):
                     .reshape(bs, num_queries * num_kp, reference_points.shape[2], reference_points.shape[3])
                 )
                 kp_memory = kp_cross_attn_memory if kp_cross_attn_memory is not None else memory
-                keypoint_tgt = keypoint_tgt + self.kp_cross_attn_dropout(
-                    self.kp_cross_attn(
+                if kp_fine is None:
+                    kp_read = self.kp_cross_attn(
                         keypoint_query,
                         bbox_ref_for_kp,
                         self.memory_in_proj(kp_memory),
@@ -1868,7 +1969,18 @@ class TransformerDecoderLayer(nn.Module):
                         memory_key_padding_mask,
                         input_spatial_shapes_hw=spatial_shapes_hw,
                     ).reshape(bs, num_queries, num_kp, kp_dim)
-                )
+                else:
+                    kp_read = self._keypoint_read_with_fine(
+                        keypoint_query.view(bs, num_queries, num_kp, kp_dim),
+                        bbox_ref_for_kp.view(bs, num_queries, num_kp, *bbox_ref_for_kp.shape[2:]),
+                        kp_memory,
+                        spatial_shapes,
+                        spatial_shapes_hw,
+                        level_start_index,
+                        memory_key_padding_mask,
+                        kp_fine,
+                    )
+                keypoint_tgt = keypoint_tgt + self.kp_cross_attn_dropout(kp_read)
                 keypoint_tgt = self.kp_cross_attn_norm(keypoint_tgt)
 
             # ========== End of Keypoint-Specific Cross-Attention =============
@@ -1902,6 +2014,7 @@ class TransformerDecoderLayer(nn.Module):
         keypoint_class_mask: Tensor | None = None,
         kp_cross_attn_memory: Tensor | None = None,
         kp_reference_points: Tensor | None = None,
+        kp_fine: FineKeypointMemory | None = None,
     ) -> Tensor | tuple[Tensor, ...]:
         return self.forward_post(
             tgt,
@@ -1920,6 +2033,7 @@ class TransformerDecoderLayer(nn.Module):
             keypoint_class_mask=keypoint_class_mask,
             kp_cross_attn_memory=kp_cross_attn_memory,
             kp_reference_points=kp_reference_points,
+            kp_fine=kp_fine,
         )
 
 
@@ -1956,7 +2070,9 @@ def build_transformer(args: BuilderArgs) -> Transformer:
         detrpose_across_topk=getattr(args, "detrpose_across_topk", 100),
         num_registers=getattr(args, "num_decoder_registers", 0),
         dual_projector_kp_only=getattr(args, "dual_projector_kp_only", False),
-        detrpose_v2=_detrpose_v2_kwargs(args) if getattr(args, "keypoint_decoder", "grouppose") == "detrpose_v2" else None,
+        detrpose_v2=_detrpose_v2_kwargs(args)
+        if getattr(args, "keypoint_decoder", "grouppose") == "detrpose_v2"
+        else None,
     )
 
 

@@ -776,6 +776,12 @@ class ModelConfig(BaseConfig):
     grouppose_keypoint_dim_downscale: int = 1
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
+    # grouppose only, off when empty: a frozen NAF upsampler (Chambon et al. 2025, "NAF: Zero-Shot Feature Upsampling
+    # via Neighborhood Attention Filtering", https://arxiv.org/abs/2511.18452; rfdetr.models.heads.naf) makes a finer
+    # copy of the keypoint map, guided by the input image; keypoint tokens ``start_index`` and above read that copy in
+    # the keypoint cross-attention. Keys: weights (path of naf_release.pth, required), scale (3), start_index (0),
+    # guide_factor (4: image size given to NAF's image encoder, as a multiple of the fine map; smaller is cheaper).
+    keypoint_naf: dict[str, Any] = Field(default_factory=dict)
     num_keypoints_per_class: list[int] = Field(default_factory=list)
     num_decoder_registers: int = 0
     mask_downsample_ratio: int = 4
@@ -826,6 +832,32 @@ class ModelConfig(BaseConfig):
         if default_pe == default_resolution // default_patch_size:
             self.positional_encoding_size = self.resolution // self.patch_size
 
+        return self
+
+    @model_validator(mode="after")
+    def _validate_keypoint_naf(self) -> "ModelConfig":
+        """``keypoint_naf`` needs the GroupPose keypoint read on its own single-level map, and known keys only."""
+        options = self.keypoint_naf
+        if not options:
+            return self
+        unknown = sorted(set(options) - {"weights", "scale", "start_index", "guide_factor"})
+        if unknown:
+            raise ValueError(f"keypoint_naf has unknown keys {unknown}")
+        if not options.get("weights"):
+            raise ValueError("keypoint_naf requires 'weights' (path of naf_release.pth)")
+        if (
+            not self.use_grouppose_keypoints
+            or self.keypoint_decoder != "grouppose"
+            or not self.keypoint_cross_attn
+            or not self.dual_projector_kp_only
+        ):
+            raise ValueError(
+                "keypoint_naf requires use_grouppose_keypoints, keypoint_decoder='grouppose', keypoint_cross_attn "
+                "and dual_projector_kp_only"
+            )
+        for key, minimum in (("scale", 1), ("start_index", 0), ("guide_factor", 1)):
+            if key in options and int(options[key]) < minimum:
+                raise ValueError(f"keypoint_naf.{key} must be >= {minimum}, got {options[key]}")
         return self
 
     @model_validator(mode="after")
