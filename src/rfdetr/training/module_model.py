@@ -563,7 +563,9 @@ class RFDETRModelModule(LightningModule):
             # per-group query slicing, class-name extraction, partial-load warnings,
             # and writes any auto-aligned ``num_classes`` back onto ``model_config``.
             load_pretrain_weights(self.model, self.model_config)
-            if model_config.use_grouppose_keypoints:
+            # Part branch: the loaded keypoint heads are frozen and must stay exactly as trained, so no reset.
+            part_branch = getattr(model_config, "keypoint_part_branch", None)
+            if model_config.use_grouppose_keypoints and not (isinstance(part_branch, list) and part_branch):
                 # Older model shims may omit the keypoint reset hook; call it only when implemented.
                 reset_keypoint_gaussian_parameters = getattr(self.model, "reset_keypoint_gaussian_parameters", None)
                 if callable(reset_keypoint_gaussian_parameters):

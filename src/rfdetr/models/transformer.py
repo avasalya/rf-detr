@@ -273,6 +273,7 @@ class Transformer(nn.Module):
         num_registers: int = 0,
         dual_projector_kp_only: bool = False,
         detrpose_v2: dict[str, Any] | None = None,
+        keypoint_part_branch: bool = False,
     ) -> None:
         super().__init__()
         self.encoder = None
@@ -297,6 +298,12 @@ class Transformer(nn.Module):
         # original-DETRPose stream built below.
         self.pose_stream_enabled = use_grouppose_keypoints and keypoint_decoder == "detrpose_v2"
         instance_keypoints = use_grouppose_keypoints and not self.pose_stream_enabled
+        # Part branch: a second copy of the GroupPose keypoint path (tokens, per-layer keypoint block) that reads the
+        # same person queries and feature map but never writes back into them. Its tokens travel behind the original
+        # ones on the keypoint axis: [B, N, K (original) + K (branch), C].
+        if keypoint_part_branch and not (instance_keypoints and keypoint_decoder == "grouppose" and two_stage):
+            raise ValueError("keypoint_part_branch needs keypoint_decoder='grouppose' with two_stage=True")
+        self.keypoint_part_branch = keypoint_part_branch
 
         decoder_layer = TransformerDecoderLayer(
             d_model,
@@ -316,6 +323,7 @@ class Transformer(nn.Module):
             inter_instance_kp_attn=inter_instance_kp_attn,
             keypoint_decoder=keypoint_decoder,
             detrpose_across_topk=detrpose_across_topk,
+            keypoint_part_branch=keypoint_part_branch,
         )
         assert decoder_norm_type in ["LN", "Identity"]
         norm_ctors: dict[str, Callable[[int], nn.Module]] = {
@@ -336,6 +344,7 @@ class Transformer(nn.Module):
             num_keypoints_per_class=self.num_keypoints_per_class,
             grouppose_keypoint_dim_downscale=grouppose_keypoint_dim_downscale,
             keypoint_decoder=keypoint_decoder,
+            keypoint_part_branch=keypoint_part_branch,
         )
 
         self.two_stage = two_stage
@@ -356,6 +365,10 @@ class Transformer(nn.Module):
                     self.enc_out_keypoint_embed = nn.ModuleList(
                         [MLP(keypoint_dim, d_model, keypoint_dim, 2) for _ in range(group_detr)]
                     )
+                    if keypoint_part_branch:
+                        self.part_keypoint_query_initializer = ConditionalQueryInitializer(
+                            d_model, total_keypoints, out_dim=keypoint_dim
+                        )
 
         self._reset_parameters()
 
@@ -1066,6 +1079,8 @@ class Transformer(nn.Module):
                 if not hasattr(self, "keypoint_query_initializer"):
                     raise ValueError("use_grouppose_keypoints=True requires keypoint initializers")
                 tgt_keypoints = self.keypoint_query_initializer(tgt)
+                if self.keypoint_part_branch:
+                    tgt_keypoints = torch.cat([tgt_keypoints, self.part_keypoint_query_initializer(tgt)], dim=2)
 
             # Route memories: kp_only mode keeps main features for detection and
             # second projector memory for keypoint cross-attention.
@@ -1179,6 +1194,19 @@ class Transformer(nn.Module):
         return tuple(return_values)
 
 
+    def sync_part_branch(self) -> None:
+        """Copy the original keypoint path's weights into the part branch (its starting point)."""
+        if not self.keypoint_part_branch:
+            return
+        self.part_keypoint_query_initializer.load_state_dict(self.keypoint_query_initializer.state_dict())
+        decoder = self.decoder
+        assert decoder.keypoint_pos_embed is not None and decoder.part_keypoint_pos_embed is not None
+        with torch.no_grad():
+            decoder.part_keypoint_pos_embed.copy_(decoder.keypoint_pos_embed)
+        for layer in decoder.layers:
+            cast(TransformerDecoderLayer, layer).sync_part_branch()
+
+
 class TransformerDecoder(nn.Module):
     """Decoder stack used by DETR transformer."""
 
@@ -1195,6 +1223,7 @@ class TransformerDecoder(nn.Module):
         num_keypoints_per_class: list[int] | None = None,
         grouppose_keypoint_dim_downscale: int = 1,
         keypoint_decoder: str = "grouppose",
+        keypoint_part_branch: bool = False,
     ) -> None:
         super().__init__()
         self.layers = _get_clones(decoder_layer, num_layers)
@@ -1219,6 +1248,9 @@ class TransformerDecoder(nn.Module):
             kp_dim = d_model // grouppose_keypoint_dim_downscale
             self.keypoint_pos_embed = nn.Parameter(torch.randn(sum(num_keypoints_per_class), kp_dim))
             self._create_keypoint_class_mask()
+        self.part_keypoint_pos_embed: nn.Parameter | None = None
+        if keypoint_part_branch and self.keypoint_pos_embed is not None:
+            self.part_keypoint_pos_embed = nn.Parameter(self.keypoint_pos_embed.detach().clone())
         self.kp_ref_point_head: MLP | None = None
         if enable_keypoint_processing and keypoint_decoder == "detrpose":
             # Sine(xy) of each keypoint / pose-centre reference -> positional query, as in DETRPose.
@@ -1344,8 +1376,11 @@ class TransformerDecoder(nn.Module):
                 raise ValueError("Keypoint processing is enabled but init_kp_ref_xy was not provided")
             keypoint_tgt = tgt_keypoints
             assert self.keypoint_pos_embed is not None, "keypoint_pos_embed must be initialized for keypoint processing"
+            kp_pos_embed = self.keypoint_pos_embed
+            if self.part_keypoint_pos_embed is not None:  # part branch: [K original + K branch]
+                kp_pos_embed = torch.cat([kp_pos_embed, self.part_keypoint_pos_embed], dim=0)
             kp_query_pos = (
-                self.keypoint_pos_embed.unsqueeze(0)
+                kp_pos_embed.unsqueeze(0)
                 .unsqueeze(0)
                 .expand(keypoint_tgt.shape[0], keypoint_tgt.shape[1], -1, -1)
             )
@@ -1523,6 +1558,7 @@ class TransformerDecoderLayer(nn.Module):
         inter_instance_kp_attn: bool = False,
         keypoint_decoder: str = "grouppose",
         detrpose_across_topk: int = 100,
+        keypoint_part_branch: bool = False,
     ) -> None:
         super().__init__()
         self.keypoint_decoder = keypoint_decoder
@@ -1613,7 +1649,23 @@ class TransformerDecoderLayer(nn.Module):
             self.instance_kp_layer_scale = nn.Parameter(torch.ones(1) * 1e-6)
             if keypoint_decoder == "detrpose":
                 self.kp_gate = KeypointGate(kp_dim)
+        # Part branch: its own copy of this layer's keypoint block (see ``_grouppose_keypoint_block``).
+        self.part_branch: nn.Module | None = None
+        if keypoint_part_branch:
+            if not enable_keypoint_processing or keypoint_decoder != "grouppose":
+                raise ValueError("keypoint_part_branch needs the GroupPose keypoint block")
+            self.part_branch = nn.Module()
+            for name in _PART_BRANCH_BLOCK_MODULES:
+                if hasattr(self, name):
+                    setattr(self.part_branch, name, copy.deepcopy(getattr(self, name)))
         self._export = False
+
+    def sync_part_branch(self) -> None:
+        """Copy this layer's original keypoint-block weights into its part branch."""
+        if self.part_branch is None:
+            return
+        for name, module in self.part_branch.named_children():
+            module.load_state_dict(cast(nn.Module, getattr(self, name)).state_dict())
 
     def with_pos_embed(self, tensor: Tensor, pos: Tensor | None) -> Tensor:
         return tensor if pos is None else tensor + pos
@@ -1706,6 +1758,127 @@ class TransformerDecoderLayer(nn.Module):
         tgt = self.kp_inst_norm(tgt + self.kp_inst_dropout(self.inst_out_proj(tokens[:, :, 0])) * self.instance_kp_layer_scale)
         return tgt, tokens[:, :, 1:]
 
+    def _grouppose_keypoint_block(
+        self,
+        m: nn.Module,
+        tgt: Tensor,
+        query_pos: Tensor | None,
+        keypoint_tgt: Tensor,
+        keypoint_pos: Tensor,
+        keypoint_class_mask: Tensor | None,
+        reference_points: Tensor,
+        memory: Tensor,
+        kp_cross_attn_memory: Tensor | None,
+        spatial_shapes: Tensor | None,
+        spatial_shapes_hw: list[tuple[int, int]] | None,
+        level_start_index: Tensor | None,
+        memory_key_padding_mask: Tensor | None,
+        write_back: bool,
+    ) -> tuple[Tensor, Tensor]:
+        """GroupPose keypoint block with the weights of ``m``: this layer itself, or its part branch.
+
+        Token self-attention within each person ([instance, K keypoints]), optional attention across people, the
+        read of the feature map, FFN. ``write_back=False`` (part branch) leaves ``tgt`` untouched.
+
+        Returns:
+            ``(tgt, keypoint_tgt)``.
+        """
+        bs, num_queries, _ = tgt.shape
+        tgt_for_kp = m.inst_in_proj(tgt)
+        tgt_for_kp_pos = m.inst_pos_in_proj(query_pos)
+
+        # ========== Begin of Keypoint-Instance Self-Attention =============
+        _, n_queries, num_kp, kp_dim = keypoint_tgt.shape
+
+        tgt_expanded = tgt_for_kp.unsqueeze(2)  # [B, N, 1, C]
+        query_expanded = torch.zeros_like(tgt_for_kp).unsqueeze(2)  # [B, N, 1, C]
+
+        combined_feat = torch.cat([tgt_expanded, keypoint_tgt], dim=2)  # [B, N, 1 + K, C]
+        combined_pos = torch.cat([query_expanded, keypoint_pos], dim=2)  # [B, N, 1 + K, C]
+
+        combined_feat = combined_feat.reshape(bs * num_queries, 1 + num_kp, kp_dim)
+        combined_pos = combined_pos.reshape(bs * num_queries, 1 + num_kp, kp_dim)
+        q = k = combined_feat + combined_pos
+        v = combined_feat
+
+        combined_out = m.kp_inst_self_attn(
+            q, k, v, attn_mask=_additive_attn_mask(keypoint_class_mask, q.dtype), need_weights=False
+        )[0]
+        combined_out = combined_out.reshape(bs, num_queries, 1 + num_kp, kp_dim)
+        tgt2 = combined_out[:, :, 0, :]
+        keypoint_tgt2 = combined_out[:, :, 1:, :]
+
+        if write_back:  # the instance slot is fed back into the box stream (never by the part branch)
+            tgt = tgt + m.kp_inst_dropout(m.inst_out_proj(tgt2)) * m.instance_kp_layer_scale
+            tgt = m.kp_inst_norm(tgt)
+        keypoint_tgt = keypoint_tgt + m.kp_dropout(keypoint_tgt2)
+        keypoint_tgt = m.kp_norm(keypoint_tgt)
+
+        # ========== End of Keypoint-Instance Self-Attention =============
+
+        # ========== Begin of Cross-Keypoint Attention =============
+        if self.inter_instance_kp_attn:
+            swapped_keypoint_tgt = keypoint_tgt.transpose(1, 2).reshape(bs * num_kp, num_queries, kp_dim)
+            swapped_keypoint_pos = (
+                tgt_for_kp_pos.unsqueeze(1)
+                .expand(bs, num_kp, num_queries, kp_dim)
+                .reshape(
+                    bs * num_kp,
+                    num_queries,
+                    kp_dim,
+                )
+            )
+            q = swapped_keypoint_tgt + swapped_keypoint_pos
+            v = swapped_keypoint_tgt
+            swapped_out = m.inter_inst_kp_attn(q, key=q, value=v, need_weights=False)[0]
+            swapped_out = swapped_out.view(bs, num_kp, num_queries, kp_dim).transpose(1, 2)
+            keypoint_tgt = keypoint_tgt + m.inter_inst_kp_dropout(swapped_out)
+            keypoint_tgt = m.inter_inst_kp_norm(keypoint_tgt)
+
+        # ========== End of Cross-Keypoint Attention =============
+
+        # ========== Begin of Keypoint-Specific Cross-Attention =============
+        if self.keypoint_cross_attn:
+            keypoint_query = self.with_pos_embed(
+                keypoint_tgt, tgt_for_kp_pos.unsqueeze(2).expand(bs, num_queries, num_kp, kp_dim)
+            )
+            keypoint_query = keypoint_query.reshape(bs, num_queries * num_kp, kp_dim)
+            bbox_ref_for_kp = (
+                reference_points.unsqueeze(2)
+                .expand(
+                    bs,
+                    num_queries,
+                    num_kp,
+                    reference_points.shape[2],
+                    reference_points.shape[3],
+                )
+                .reshape(bs, num_queries * num_kp, reference_points.shape[2], reference_points.shape[3])
+            )
+            kp_memory = kp_cross_attn_memory if kp_cross_attn_memory is not None else memory
+            keypoint_tgt = keypoint_tgt + m.kp_cross_attn_dropout(
+                m.kp_cross_attn(
+                    keypoint_query,
+                    bbox_ref_for_kp,
+                    m.memory_in_proj(kp_memory),
+                    spatial_shapes,
+                    level_start_index,
+                    memory_key_padding_mask,
+                    input_spatial_shapes_hw=spatial_shapes_hw,
+                ).reshape(bs, num_queries, num_kp, kp_dim)
+            )
+            keypoint_tgt = m.kp_cross_attn_norm(keypoint_tgt)
+
+        # ========== End of Keypoint-Specific Cross-Attention =============
+
+        # ========== Begin of Keypoint-Specific FFN =============
+        keypoint_tgt = keypoint_tgt + m.kp_dropout4(
+            m.kp_linear3(m.kp_dropout2(self.activation(m.kp_linear1(keypoint_tgt))))
+        )
+        keypoint_tgt = m.kp_norm5(keypoint_tgt)
+        # ========== End of Keypoint-Specific FFN =============
+
+        return tgt, keypoint_tgt
+
     def forward_post(
         self,
         tgt: Tensor,
@@ -1788,99 +1961,23 @@ class TransformerDecoderLayer(nn.Module):
                     memory_key_padding_mask,
                 )
 
-            tgt_for_kp = self.inst_in_proj(tgt)
-            tgt_for_kp_pos = self.inst_pos_in_proj(query_pos)
-
-            # ========== Begin of Keypoint-Instance Self-Attention =============
-            _, n_queries, num_kp, kp_dim = keypoint_tgt.shape
-
-            tgt_expanded = tgt_for_kp.unsqueeze(2)  # [B, N, 1, C]
-            query_expanded = torch.zeros_like(tgt_for_kp).unsqueeze(2)  # [B, N, 1, C]
-
-            combined_feat = torch.cat([tgt_expanded, keypoint_tgt], dim=2)  # [B, N, 1 + K, C]
-            combined_pos = torch.cat([query_expanded, keypoint_pos], dim=2)  # [B, N, 1 + K, C]
-
-            combined_feat = combined_feat.reshape(bs * num_queries, 1 + num_kp, kp_dim)
-            combined_pos = combined_pos.reshape(bs * num_queries, 1 + num_kp, kp_dim)
-            q = k = combined_feat + combined_pos
-            v = combined_feat
-
-            combined_out = self.kp_inst_self_attn(
-                q, k, v, attn_mask=_additive_attn_mask(keypoint_class_mask, q.dtype), need_weights=False
-            )[0]
-            combined_out = combined_out.reshape(bs, num_queries, 1 + num_kp, kp_dim)
-            tgt2 = combined_out[:, :, 0, :]
-            keypoint_tgt2 = combined_out[:, :, 1:, :]
-
-            tgt = tgt + self.kp_inst_dropout(self.inst_out_proj(tgt2)) * self.instance_kp_layer_scale
-            tgt = self.kp_inst_norm(tgt)
-            keypoint_tgt = keypoint_tgt + self.kp_dropout(keypoint_tgt2)
-            keypoint_tgt = self.kp_norm(keypoint_tgt)
-
-            # ========== End of Keypoint-Instance Self-Attention =============
-
-            # ========== Begin of Cross-Keypoint Attention =============
-            if self.inter_instance_kp_attn:
-                swapped_keypoint_tgt = keypoint_tgt.transpose(1, 2).reshape(bs * num_kp, num_queries, kp_dim)
-                swapped_keypoint_pos = (
-                    tgt_for_kp_pos.unsqueeze(1)
-                    .expand(bs, num_kp, num_queries, kp_dim)
-                    .reshape(
-                        bs * num_kp,
-                        num_queries,
-                        kp_dim,
-                    )
-                )
-                q = swapped_keypoint_tgt + swapped_keypoint_pos
-                v = swapped_keypoint_tgt
-                swapped_out = self.inter_inst_kp_attn(q, key=q, value=v, need_weights=False)[0]
-                swapped_out = swapped_out.view(bs, num_kp, num_queries, kp_dim).transpose(1, 2)
-                keypoint_tgt = keypoint_tgt + self.inter_inst_kp_dropout(swapped_out)
-                keypoint_tgt = self.inter_inst_kp_norm(keypoint_tgt)
-
-            # ========== End of Cross-Keypoint Attention =============
-
-            # ========== Begin of Keypoint-Specific Cross-Attention =============
-            if self.keypoint_cross_attn:
-                keypoint_query = self.with_pos_embed(
-                    keypoint_tgt, tgt_for_kp_pos.unsqueeze(2).expand(bs, num_queries, num_kp, kp_dim)
-                )
-                keypoint_query = keypoint_query.reshape(bs, num_queries * num_kp, kp_dim)
-                bbox_ref_for_kp = (
-                    reference_points.unsqueeze(2)
-                    .expand(
-                        bs,
-                        num_queries,
-                        num_kp,
-                        reference_points.shape[2],
-                        reference_points.shape[3],
-                    )
-                    .reshape(bs, num_queries * num_kp, reference_points.shape[2], reference_points.shape[3])
-                )
-                kp_memory = kp_cross_attn_memory if kp_cross_attn_memory is not None else memory
-                keypoint_tgt = keypoint_tgt + self.kp_cross_attn_dropout(
-                    self.kp_cross_attn(
-                        keypoint_query,
-                        bbox_ref_for_kp,
-                        self.memory_in_proj(kp_memory),
-                        spatial_shapes,
-                        level_start_index,
-                        memory_key_padding_mask,
-                        input_spatial_shapes_hw=spatial_shapes_hw,
-                    ).reshape(bs, num_queries, num_kp, kp_dim)
-                )
-                keypoint_tgt = self.kp_cross_attn_norm(keypoint_tgt)
-
-            # ========== End of Keypoint-Specific Cross-Attention =============
-
-            # ========== Begin of Keypoint-Specific FFN =============
-            keypoint_tgt = keypoint_tgt + self.kp_dropout4(
-                self.kp_linear3(self.kp_dropout2(self.activation(self.kp_linear1(keypoint_tgt))))
+            shared = (
+                keypoint_class_mask, reference_points, memory, kp_cross_attn_memory, spatial_shapes, spatial_shapes_hw,
+                level_start_index, memory_key_padding_mask,
             )
-            keypoint_tgt = self.kp_norm5(keypoint_tgt)
-            # ========== End of Keypoint-Specific FFN =============
-
-            return tgt, keypoint_tgt
+            if self.part_branch is None:
+                return self._grouppose_keypoint_block(self, tgt, query_pos, keypoint_tgt, keypoint_pos, *shared, True)
+            # Part branch: the tokens are [K original, K branch]. The branch block gets the same inputs as the original
+            # one (the person queries before its write-back) with its own weights and tokens; its instance-slot output
+            # is dropped, so the box stream and the original tokens are untouched.
+            half = keypoint_tgt.shape[2] // 2
+            new_tgt, base_keypoint_tgt = self._grouppose_keypoint_block(
+                self, tgt, query_pos, keypoint_tgt[:, :, :half], keypoint_pos[:, :, :half], *shared, True
+            )
+            _, part_keypoint_tgt = self._grouppose_keypoint_block(
+                self.part_branch, tgt, query_pos, keypoint_tgt[:, :, half:], keypoint_pos[:, :, half:], *shared, False
+            )
+            return new_tgt, torch.cat([base_keypoint_tgt, part_keypoint_tgt], dim=2)
 
         return tgt
 
@@ -1923,6 +2020,15 @@ class TransformerDecoderLayer(nn.Module):
         )
 
 
+# Submodules of the GroupPose keypoint block that the part branch owns a copy of (everything the block uses except
+# the write-back into the person query: inst_out_proj, kp_inst_dropout, kp_inst_norm, instance_kp_layer_scale).
+_PART_BRANCH_BLOCK_MODULES = (
+    "inst_in_proj", "inst_pos_in_proj", "memory_in_proj", "kp_inst_self_attn", "kp_norm", "kp_dropout",
+    "inter_inst_kp_attn", "inter_inst_kp_dropout", "inter_inst_kp_norm", "kp_cross_attn", "kp_cross_attn_dropout",
+    "kp_cross_attn_norm", "kp_linear1", "kp_dropout2", "kp_linear3", "kp_dropout4", "kp_norm5",
+)
+
+
 def _get_clones(module: nn.Module, num_clones: int) -> nn.ModuleList:
     return nn.ModuleList([copy.deepcopy(module) for i in range(num_clones)])
 
@@ -1957,6 +2063,7 @@ def build_transformer(args: BuilderArgs) -> Transformer:
         num_registers=getattr(args, "num_decoder_registers", 0),
         dual_projector_kp_only=getattr(args, "dual_projector_kp_only", False),
         detrpose_v2=_detrpose_v2_kwargs(args) if getattr(args, "keypoint_decoder", "grouppose") == "detrpose_v2" else None,
+        keypoint_part_branch=bool(getattr(args, "keypoint_part_branch", None)),
     )
 
 

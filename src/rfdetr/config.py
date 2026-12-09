@@ -774,6 +774,10 @@ class ModelConfig(BaseConfig):
     # proposals are score-sorted); remaining queries skip it. ``0`` means all queries.
     detrpose_across_topk: int = 100
     grouppose_keypoint_dim_downscale: int = 1
+    # Part branch (grouppose only): the keypoint indices a second, separately trained copy of the keypoint path
+    # outputs (e.g. 23..132 = the 110 face and hand points of COCO-WholeBody). Every other weight is frozen and every
+    # other output stays the original model's. Empty = off.
+    keypoint_part_branch: list[int] = Field(default_factory=list)
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)

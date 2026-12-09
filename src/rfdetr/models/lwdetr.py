@@ -138,6 +138,7 @@ class LWDETR(nn.Module):
         use_grouppose_keypoints: bool = False,
         num_keypoints_per_class: list[int] | None = None,
         grouppose_keypoint_dim_downscale: int = 1,
+        keypoint_part_branch: list[int] | None = None,
     ) -> None:
         """Initializes the model.
 
@@ -210,6 +211,24 @@ class LWDETR(nn.Module):
             nn.init.constant_(keypoint_out_layer.bias.data, 0)
         else:
             self.keypoint_embed = None
+        # Part branch (keypoint_part_branch = the keypoint indices it owns, e.g. the 110 hand and face points): a copy
+        # of the keypoint path that trains alone while every other weight is frozen. Boxes, scores and all other
+        # keypoints stay the original model's; only x, y, findable, visible and the Gaussian terms of the listed
+        # keypoints are taken from the branch.
+        self.keypoint_part_branch = sorted(set(keypoint_part_branch or []))
+        self.part_keypoint_embed: MLP | None = None
+        self.part_branch_route = True  # False: output the original keypoints everywhere (baseline check)
+        if self.keypoint_part_branch:
+            total_keypoints = sum(self.num_keypoints_per_class)
+            if self.keypoint_embed is None or not getattr(self.transformer, "keypoint_part_branch", False):
+                raise ValueError("keypoint_part_branch needs the GroupPose keypoint head and a transformer part branch")
+            if self.keypoint_part_branch[0] < 0 or self.keypoint_part_branch[-1] >= total_keypoints:
+                raise ValueError(f"keypoint_part_branch indices must lie in [0, {total_keypoints})")
+            self.part_keypoint_embed = copy.deepcopy(self.keypoint_embed)
+            route = torch.zeros(total_keypoints, 8, dtype=torch.bool)
+            route[self.keypoint_part_branch, :7] = True  # channel 7 feeds the person score: always the original
+            self._part_route_mask: Tensor
+            self.register_buffer("_part_route_mask", route, persistent=False)
         if self.keypoint_decoder == "detrpose" and self.keypoint_embed is not None:
             # Share the keypoint head with the decoder for per-layer reference refinement. ``object.__setattr__``
             # keeps it out of the decoder's ``_modules`` so no duplicate state-dict keys are created.
@@ -243,6 +262,43 @@ class LWDETR(nn.Module):
                 )
 
         self._export = False
+        if self.keypoint_part_branch:
+            self.sync_part_branch()
+            self.freeze_all_but_part_branch()
+
+    @staticmethod
+    def is_part_branch_parameter(name: str) -> bool:
+        """True for a parameter / state-dict key of the part branch (a path component starting with ``part_``)."""
+        return any(component.startswith("part_") for component in name.split("."))
+
+    def sync_part_branch(self) -> None:
+        """Start the part branch as an exact copy of the original keypoint path (tokens, blocks, head)."""
+        if self.part_keypoint_embed is None or self.keypoint_embed is None:
+            return
+        self.part_keypoint_embed.load_state_dict(self.keypoint_embed.state_dict())
+        self.transformer.sync_part_branch()
+
+    def freeze_all_but_part_branch(self) -> None:
+        """Only the part branch trains: every other parameter stops requiring gradient."""
+        for name, parameter in self.named_parameters():
+            parameter.requires_grad_(self.is_part_branch_parameter(name))
+
+    def _keypoint_head_delta(self, keypoint_hs: Tensor) -> Tensor:
+        """Raw keypoint head output ``[..., K, 8]``; with a part branch, its keypoints routed in.
+
+        ``keypoint_hs`` is ``[..., K, C]``, or ``[..., 2K, C]`` with a part branch (original tokens, then the
+        branch's). The branch replaces channels 0-6 of its keypoints; channel 7 (the keypoint's term in the person
+        score) and every other keypoint stay the original head's.
+        """
+        assert self.keypoint_embed is not None
+        if self.part_keypoint_embed is None:
+            return cast(Tensor, self.keypoint_embed(keypoint_hs))
+        num_keypoints = keypoint_hs.shape[-2] // 2
+        base = self.keypoint_embed(keypoint_hs[..., :num_keypoints, :])
+        if not self.part_branch_route:
+            return cast(Tensor, base)
+        part = self.part_keypoint_embed(keypoint_hs[..., num_keypoints:, :])
+        return torch.where(self._part_route_mask, part, base)
 
     def reinitialize_detection_head(self, num_classes: int) -> None:
         """Resize the detection classification head to *num_classes* outputs.
@@ -321,6 +377,8 @@ class LWDETR(nn.Module):
 
         schema = list(num_keypoints_per_class)
         total_keypoints = sum(schema)
+        if self.keypoint_part_branch and total_keypoints != sum(self.num_keypoints_per_class):
+            raise ValueError("keypoint_part_branch: the keypoint schema cannot be resized (the branch is a copy of it)")
         self.num_keypoints_per_class = schema
         self._kp_active_mask = self._create_kp_active_mask(schema).to(self._kp_active_mask.device)
 
@@ -571,7 +629,7 @@ class LWDETR(nn.Module):
                 if keypoint_hs is None:
                     raise ValueError("use_grouppose_keypoints=True requires keypoint_hs from transformer outputs.")
 
-                outputs_keypoints_delta = self.keypoint_embed(keypoint_hs)
+                outputs_keypoints_delta = self._keypoint_head_delta(keypoint_hs)
                 # ``compute_l1_keypoint_loss`` guards its own non-finite inputs with ``torch.where``,
                 # but that can only zero the gradient flowing *into* this multiply, not the multiply's
                 # own local backward (``d(a*b)/d(b) == a``): a non-finite ``a`` here still poisons
@@ -897,7 +955,7 @@ class LWDETR(nn.Module):
             if self.use_grouppose_keypoints and self.keypoint_embed is not None:
                 if keypoint_hs is None:
                     raise ValueError("use_grouppose_keypoints=True requires keypoint_hs from transformer outputs.")
-                outputs_keypoints_delta = self.keypoint_embed(keypoint_hs)
+                outputs_keypoints_delta = self._keypoint_head_delta(keypoint_hs)
                 # Same math as ``forward``'s ``delta_xy * ref_wh.unsqueeze(-2) + ref_xy.unsqueeze(-2)``, but on the
                 # flattened ``(..., K * 2)`` layout: onnx2tf mis-transposes the rank-4 broadcast over the keypoint
                 # axis and the TFLite conversion fails (#1514). ``repeat`` with a full-rank argument, not ``tile``: the
@@ -1095,6 +1153,7 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         use_grouppose_keypoints=getattr(args, "use_grouppose_keypoints", False),
         num_keypoints_per_class=getattr(args, "num_keypoints_per_class", []),
         grouppose_keypoint_dim_downscale=getattr(args, "grouppose_keypoint_dim_downscale", 1),
+        keypoint_part_branch=getattr(args, "keypoint_part_branch", None),
     )
     return model
 

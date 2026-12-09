@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import os
+from types import SimpleNamespace
 from typing import Any, cast
 
 import torch
@@ -622,6 +623,27 @@ def load_pretrain_weights(
         checkpoint["model"].pop("_kp_active_mask", None)
     interpolate_position_embeddings(checkpoint["model"], mc.positional_encoding_size)
     incompatible = nn_model.load_state_dict(checkpoint["model"], strict=False)
+    # Part branch (keypoint_part_branch): a checkpoint of the original model has no branch weights, so the branch
+    # starts as a copy of the keypoint path just loaded. A checkpoint that has only some of them is broken.
+    part_branch = getattr(nn_model, "keypoint_part_branch", None)
+    if isinstance(part_branch, list) and part_branch:
+        branch_keys = [k for k in nn_model.state_dict() if nn_model.is_part_branch_parameter(k)]
+        branch_missing = [k for k in incompatible.missing_keys if nn_model.is_part_branch_parameter(k)]
+        if branch_missing and len(branch_missing) != len(branch_keys):
+            raise RuntimeError(
+                f"load_pretrain_weights: {pretrain_weights} has {len(branch_keys) - len(branch_missing)} of "
+                f"{len(branch_keys)} part-branch weights; missing e.g. {branch_missing[:3]}"
+            )
+        if branch_missing:
+            nn_model.sync_part_branch()
+            logger.info(
+                "load_pretrain_weights: part branch (%d tensors) initialised as a copy of the loaded keypoint path.",
+                len(branch_keys),
+            )
+            incompatible = SimpleNamespace(
+                missing_keys=[k for k in incompatible.missing_keys if not nn_model.is_part_branch_parameter(k)],
+                unexpected_keys=list(incompatible.unexpected_keys),
+            )
     _warn_on_partial_load(incompatible, pretrain_weights)
 
     if should_restore_config_keypoint_schema and hasattr(nn_model, "reinitialize_keypoint_head"):

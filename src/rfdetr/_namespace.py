@@ -59,6 +59,7 @@ _MC_NAMESPACE_FIELDS = {
     "detrpose_v2",
     "cross_attn_projector_scale",
     "grouppose_keypoint_dim_downscale",
+    "keypoint_part_branch",
     "dual_projector",
     "dual_projector_kp_only",
     "num_keypoints_per_class",

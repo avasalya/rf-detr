@@ -51,6 +51,7 @@ class BuilderArgs(Protocol):
     detrpose_v2: dict[str, object]
     cross_attn_projector_scale: list[str] | None
     grouppose_keypoint_dim_downscale: int
+    keypoint_part_branch: list[int]
     dual_projector: bool
     dual_projector_kp_only: bool
     num_keypoints_per_class: list[int]
