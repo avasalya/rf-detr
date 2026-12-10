@@ -283,22 +283,49 @@ class LWDETR(nn.Module):
         for name, parameter in self.named_parameters():
             parameter.requires_grad_(self.is_part_branch_parameter(name))
 
-    def _keypoint_head_delta(self, keypoint_hs: Tensor) -> Tensor:
+    def _keypoint_head_delta(self, keypoint_hs: Tensor) -> tuple[Tensor, Tensor | None]:
         """Raw keypoint head output ``[..., K, 8]``; with a part branch, its keypoints routed in.
 
         ``keypoint_hs`` is ``[..., K, C]``, or ``[..., 2K, C]`` with a part branch (original tokens, then the
         branch's). The branch replaces channels 0-6 of its keypoints; channel 7 (the keypoint's term in the person
         score) and every other keypoint stay the original head's.
+
+        Returns:
+            ``(delta, original)``: ``original`` is the original head's own output when the branch replaced part of
+            ``delta`` (the person score is computed from it, see ``pred_keypoints_score``), else ``None``.
         """
         assert self.keypoint_embed is not None
         if self.part_keypoint_embed is None:
-            return cast(Tensor, self.keypoint_embed(keypoint_hs))
+            return cast(Tensor, self.keypoint_embed(keypoint_hs)), None
         num_keypoints = keypoint_hs.shape[-2] // 2
-        base = self.keypoint_embed(keypoint_hs[..., :num_keypoints, :])
+        base = cast(Tensor, self.keypoint_embed(keypoint_hs[..., :num_keypoints, :]))
         if not self.part_branch_route:
-            return cast(Tensor, base)
+            return base, None
         part = self.part_keypoint_embed(keypoint_hs[..., num_keypoints:, :])
-        return torch.where(self._part_route_mask, part, base)
+        return torch.where(self._part_route_mask, part, base), base
+
+    def _decode_keypoint_delta(self, delta: Tensor, ref_unsigmoid: Tensor, kp_ref_offsets: Tensor | None) -> Tensor:
+        """Keypoint head output ``[L, B, N, K, 8]`` -> per-layer keypoints in the class-padded layout.
+
+        x, y become image-normalised coordinates (box-relative offset * box size + box centre); the other channels
+        pass through.
+        """
+        # ``compute_l1_keypoint_loss`` guards its own non-finite inputs with ``torch.where``,
+        # but that can only zero the gradient flowing *into* this multiply, not the multiply's
+        # own local backward (``d(a*b)/d(b) == a``): a non-finite ``a`` here still poisons
+        # ``ref_wh``'s gradient via ``0.0 * nan == nan``, and ``ref_wh`` is shared with the
+        # box head. Sanitize at the source instead, before it ever reaches that multiply.
+        delta = torch.nan_to_num(delta, nan=0.0, posinf=0.0, neginf=0.0)
+        ref_wh = ref_unsigmoid[..., 2:].unsqueeze(-2)
+        ref_xy = ref_unsigmoid[..., :2].unsqueeze(-2)
+        keypoints_delta_xy = delta[..., :2]
+        if kp_ref_offsets is not None:
+            keypoints_delta_xy = keypoints_delta_xy + kp_ref_offsets
+        keypoints_xy = keypoints_delta_xy * ref_wh + ref_xy
+        compact = torch.cat([keypoints_xy, delta[..., 2:]], dim=-1)
+        return torch.stack(
+            [self._format_keypoint_output(layer, layer.shape[0], layer.shape[1]) for layer in compact], dim=0
+        )
 
     def reinitialize_detection_head(self, num_classes: int) -> None:
         """Resize the detection classification head to *num_classes* outputs.
@@ -619,6 +646,7 @@ class LWDETR(nn.Module):
 
             outputs_class = self.class_embed(hs)
             outputs_keypoints = None
+            score_keypoints = None  # part branch: the original model's keypoints, for the person score
             pose_logits = pose_valid = None
             if pose_out is not None:
                 outputs_class, outputs_keypoints, pose_logits, pose_valid = self._detrpose_v2_layer_outputs(
@@ -629,33 +657,13 @@ class LWDETR(nn.Module):
                 if keypoint_hs is None:
                     raise ValueError("use_grouppose_keypoints=True requires keypoint_hs from transformer outputs.")
 
-                outputs_keypoints_delta = self._keypoint_head_delta(keypoint_hs)
-                # ``compute_l1_keypoint_loss`` guards its own non-finite inputs with ``torch.where``,
-                # but that can only zero the gradient flowing *into* this multiply, not the multiply's
-                # own local backward (``d(a*b)/d(b) == a``): a non-finite ``a`` here still poisons
-                # ``ref_wh``'s gradient via ``0.0 * nan == nan``, and ``ref_wh`` is shared with the
-                # box head. Sanitize at the source instead, before it ever reaches that multiply.
-                outputs_keypoints_delta = torch.nan_to_num(outputs_keypoints_delta, nan=0.0, posinf=0.0, neginf=0.0)
-                ref_wh = ref_unsigmoid[..., 2:].unsqueeze(-2)
-                ref_xy = ref_unsigmoid[..., :2].unsqueeze(-2)
-                keypoints_delta_xy = outputs_keypoints_delta[..., :2]
-                if kp_ref_offsets is not None:
-                    keypoints_delta_xy = keypoints_delta_xy + kp_ref_offsets
-                keypoints_xy = keypoints_delta_xy * ref_wh + ref_xy
-                keypoints_other = outputs_keypoints_delta[..., 2:]
-                outputs_keypoints_compact = torch.cat([keypoints_xy, keypoints_other], dim=-1)
-
-                layer_outputs_keypoints = []
-                for layer_idx in range(outputs_keypoints_compact.shape[0]):
-                    compact_preds = outputs_keypoints_compact[layer_idx]
-                    layer_outputs_keypoints.append(
-                        self._format_keypoint_output(
-                            compact_preds,
-                            compact_preds.shape[0],
-                            compact_preds.shape[1],
-                        )
-                    )
-                outputs_keypoints = torch.stack(layer_outputs_keypoints, dim=0)
+                outputs_keypoints_delta, original_delta = self._keypoint_head_delta(keypoint_hs)
+                outputs_keypoints = self._decode_keypoint_delta(outputs_keypoints_delta, ref_unsigmoid, kp_ref_offsets)
+                if original_delta is not None:
+                    # Part branch: postprocessing folds the keypoints' uncertainty into the person score. That term
+                    # is computed from the original model's keypoints, so the ranking of detections stays its own.
+                    with torch.no_grad():
+                        score_keypoints = self._decode_keypoint_delta(original_delta, ref_unsigmoid, kp_ref_offsets)[-1]
                 outputs_class = outputs_class + self._aggregate_keypoint_class_logits(outputs_keypoints)
 
             if self.segmentation_head is not None:
@@ -666,6 +674,8 @@ class LWDETR(nn.Module):
                 out["pred_masks"] = outputs_masks[-1]
             if outputs_keypoints is not None:
                 out["pred_keypoints"] = outputs_keypoints[-1]
+            if score_keypoints is not None:
+                out["pred_keypoints_score"] = score_keypoints
             if self.aux_loss:
                 out["aux_outputs"] = self._set_aux_loss(
                     outputs_class,
@@ -955,7 +965,7 @@ class LWDETR(nn.Module):
             if self.use_grouppose_keypoints and self.keypoint_embed is not None:
                 if keypoint_hs is None:
                     raise ValueError("use_grouppose_keypoints=True requires keypoint_hs from transformer outputs.")
-                outputs_keypoints_delta = self._keypoint_head_delta(keypoint_hs)
+                outputs_keypoints_delta = self._keypoint_head_delta(keypoint_hs)[0]
                 # Same math as ``forward``'s ``delta_xy * ref_wh.unsqueeze(-2) + ref_xy.unsqueeze(-2)``, but on the
                 # flattened ``(..., K * 2)`` layout: onnx2tf mis-transposes the rank-4 broadcast over the keypoint
                 # axis and the TFLite conversion fails (#1514). ``repeat`` with a full-rank argument, not ``tile``: the

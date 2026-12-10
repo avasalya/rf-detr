@@ -1038,7 +1038,8 @@ class RFDETRModelModule(LightningModule):
                 inference_outputs = {
                     k: v[:, :nq] if v.ndim >= 2 else v
                     for k, v in outputs.items()
-                    if k in ("pred_logits", "pred_boxes", "pred_masks", "pred_keypoints") and isinstance(v, Tensor)
+                    if k in ("pred_logits", "pred_boxes", "pred_masks", "pred_keypoints", "pred_keypoints_score")
+                    and isinstance(v, Tensor)
                 }
                 results = self.postprocess(inference_outputs, orig_sizes)
             return {

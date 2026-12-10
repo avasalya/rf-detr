@@ -51,7 +51,9 @@ class PostProcess(nn.Module):
 
         Args:
             outputs: Model output dictionary containing ``pred_logits`` and ``pred_boxes`` plus optional
-                ``pred_masks`` or ``pred_keypoints``.
+                ``pred_masks`` or ``pred_keypoints``. ``pred_keypoints_score`` (part-branch models: the original
+                model's keypoints) replaces ``pred_keypoints`` as the source of the uncertainty folded into the
+                object score.
             target_sizes: Per-image ``(height, width)`` tensor. For inference and evaluation this should be the
                 original image size so normalized boxes and keypoints are returned in source-image pixel coordinates.
             score_threshold: Optional confidence threshold already known to the caller. Detections scoring at or
@@ -88,7 +90,9 @@ class PostProcess(nn.Module):
                 score_threshold=score_threshold,
             )
         if out_keypoints is not None:
-            return self._postprocess_keypoints(out_keypoints, scores, labels, boxes, topk_boxes, target_sizes)
+            return self._postprocess_keypoints(
+                out_keypoints, scores, labels, boxes, topk_boxes, target_sizes, outputs.get("pred_keypoints_score")
+            )
         return self._postprocess_boxes(scores, labels, boxes)
 
     @staticmethod
@@ -278,6 +282,7 @@ class PostProcess(nn.Module):
         boxes: torch.Tensor,
         topk_boxes: torch.Tensor,
         target_sizes: torch.Tensor,
+        score_keypoints: torch.Tensor | None = None,
     ) -> list[dict[str, torch.Tensor]]:
         """Select class-specific keypoints and optionally fuse object scores.
 
@@ -290,6 +295,8 @@ class PostProcess(nn.Module):
             boxes: Selected absolute boxes.
             topk_boxes: Selected query indices.
             target_sizes: Per-image ``(height, width)`` tensor.
+            score_keypoints: Keypoint predictions (same shape as ``out_keypoints``) whose uncertainty is fused
+                into the object scores; ``None`` uses ``out_keypoints``.
 
         Returns:
             One result dict per image containing postprocessed object scores,
@@ -320,6 +327,9 @@ class PostProcess(nn.Module):
                     output_keypoint_precision=output_keypoint_precision,
                     num_keypoint_classes=num_keypoint_classes,
                     max_num_keypoints=max_num_keypoints,
+                    score_keypoints_i=None
+                    if score_keypoints is None
+                    else self._gather_keypoints_for_queries(score_keypoints[i], topk_boxes[i]),
                 )
 
             results.append(
@@ -381,6 +391,7 @@ class PostProcess(nn.Module):
         output_keypoint_precision: torch.Tensor,
         num_keypoint_classes: int,
         max_num_keypoints: int,
+        score_keypoints_i: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Decode selected keypoints for one image into output tensors.
 
@@ -394,6 +405,8 @@ class PostProcess(nn.Module):
                 fill.
             num_keypoint_classes: Number of class slots in the keypoint schema.
             max_num_keypoints: Padded keypoint count per class slot.
+            score_keypoints_i: Gathered keypoint predictions whose uncertainty is fused into the object scores;
+                ``None`` uses ``keypoints_i``.
 
         Returns:
             Updated object scores, keypoint outputs, and precision outputs. The
@@ -420,7 +433,10 @@ class PostProcess(nn.Module):
         selected_labels = labels_i[valid_indices]
         selected_keypoints = reshaped[valid_indices, selected_labels]
         if self.trace_alpha > 0 and selected_keypoints.shape[-1] >= 7:
-            scores_i = self._apply_keypoint_trace_fusion(scores_i, valid_indices, selected_labels, selected_keypoints)
+            fusion_keypoints = selected_keypoints
+            if score_keypoints_i is not None:
+                fusion_keypoints = score_keypoints_i.view(reshaped.shape)[valid_indices, selected_labels]
+            scores_i = self._apply_keypoint_trace_fusion(scores_i, valid_indices, selected_labels, fusion_keypoints)
 
         img_h, img_w = target_size
         has_precision = selected_keypoints.shape[-1] >= 7

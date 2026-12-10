@@ -14,6 +14,7 @@ import torch
 from torch import nn
 
 from rfdetr.models.lwdetr import LWDETR
+from rfdetr.models.postprocess import PostProcess
 from rfdetr.models.transformer import Transformer
 from rfdetr.training.callbacks.ema import RFDETREMACallback
 from rfdetr.utilities.tensors import NestedTensor
@@ -261,6 +262,29 @@ class TestModelPartBranch:
         with torch.no_grad():
             unrouted = model(torch.ones(2, 3, 8, 8))
         assert torch.equal(unrouted["pred_keypoints"], plain["pred_keypoints"])
+
+    def test_score_keypoints_are_the_original_ones(self) -> None:
+        """``pred_keypoints_score`` (what the person score is fused with) is the original model's keypoint output."""
+        plain, routed, model = _outputs(trained_branch=True)
+        assert "pred_keypoints_score" not in plain
+        assert torch.equal(routed["pred_keypoints_score"], plain["pred_keypoints"])
+        model.part_branch_route = False
+        with torch.no_grad():
+            assert "pred_keypoints_score" not in model(torch.ones(2, 3, 8, 8))
+
+    def test_postprocessed_scores_identical(self) -> None:
+        """After postprocessing (uncertainty folded into the score) scores, labels and boxes equal the original's."""
+        plain, routed, _ = _outputs(trained_branch=True)
+        postprocess = PostProcess(num_select=2 * NUM_QUERIES, num_keypoints_per_class=[NUM_KEYPOINTS])
+        sizes = torch.tensor([[32, 32], [32, 32]])
+        plain_results, routed_results = postprocess(plain, sizes), postprocess(routed, sizes)
+        for plain_result, routed_result in zip(plain_results, routed_results):
+            for key in ("scores", "labels", "boxes"):
+                assert torch.equal(routed_result[key], plain_result[key])
+            assert not torch.equal(routed_result["keypoints"], plain_result["keypoints"])
+        # Without the original keypoints the branch's uncertainty would move the scores.
+        without = postprocess({k: v for k, v in routed.items() if k != "pred_keypoints_score"}, sizes)
+        assert not torch.equal(without[0]["scores"], plain_results[0]["scores"])
 
     def test_export_matches_forward(self) -> None:
         """``forward_export`` routes the same keypoints as ``forward``."""
