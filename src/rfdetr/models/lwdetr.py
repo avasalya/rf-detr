@@ -245,6 +245,9 @@ class LWDETR(nn.Module):
             routed = set(self.keypoint_part_branch)
             if any(index not in routed for start, end in self.keypoint_part_anchors for index in range(start, end)):
                 raise ValueError("keypoint_part_anchors: every keypoint of a part must be in keypoint_part_branch")
+            # The decoder computes the part boxes from the original keypoints. ``object.__setattr__`` keeps the head
+            # out of the decoder's ``_modules`` so no duplicate state-dict keys are created.
+            object.__setattr__(self.transformer.decoder, "_keypoint_head", self.keypoint_embed)
         # Part units (keypoint_part_anchor_units, training only): the branch is also trained on ground-truth part
         # boxes, of people and of part-only instances (face / hand datasets), see ``rfdetr.models.part_units``.
         # A unit's keypoints are ``box centre + correction * box size``; the box carries DN-DETR box noise.
@@ -254,9 +257,6 @@ class LWDETR(nn.Module):
             self.keypoint_part_anchors and getattr(self.transformer, "keypoint_part_anchor_units", False)
         ):
             raise ValueError("keypoint_part_anchor_units needs keypoint_part_anchors and a transformer with part units")
-            # The decoder computes the part boxes from the original keypoints. ``object.__setattr__`` keeps the head
-            # out of the decoder's ``_modules`` so no duplicate state-dict keys are created.
-            object.__setattr__(self.transformer.decoder, "_keypoint_head", self.keypoint_embed)
         if self.keypoint_decoder == "detrpose" and self.keypoint_embed is not None:
             # Share the keypoint head with the decoder for per-layer reference refinement. ``object.__setattr__``
             # keeps it out of the decoder's ``_modules`` so no duplicate state-dict keys are created.

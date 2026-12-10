@@ -452,6 +452,14 @@ class TestModelPartAnchors:
             assert torch.equal(routed[key], plain[key]), key
         assert torch.equal(routed["pred_keypoints_score"], plain["pred_keypoints"])
 
+    @pytest.mark.parametrize("part_units", [False, True])
+    def test_decoder_gets_the_original_keypoint_head(self, part_units: bool) -> None:
+        """The decoder computes the part boxes with the original head, with and without part units."""
+        transformer = MagicMock()
+        transformer.d_model = HIDDEN
+        model = _model(BRANCH_KEYPOINTS, transformer, PART_ANCHORS, part_units=part_units)
+        assert transformer.decoder._keypoint_head is model.keypoint_embed
+
     def test_untrained_aux_layers_output_the_final_original_keypoints(self) -> None:
         """Every layer's branch keypoints start from the original model's final keypoints, not that layer's."""
         plain, routed, _ = _outputs(trained_branch=False, part_anchors=PART_ANCHORS)
