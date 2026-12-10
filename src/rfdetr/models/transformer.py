@@ -423,6 +423,11 @@ class Transformer(nn.Module):
                         )
 
         self._reset_parameters()
+        # The xavier pass above also re-drew the part-box positional head's last layer; its start is zero.
+        pos_head = getattr(self.decoder, "part_anchor_pos_head", None)
+        if pos_head is not None:
+            nn.init.zeros_(cast(nn.Linear, pos_head.layers[-1]).weight)
+            nn.init.zeros_(cast(nn.Linear, pos_head.layers[-1]).bias)
 
         # Built after ``_reset_parameters`` so the original DETRPose initialisation (zero-init heads, Gate, LQE,
         # deformable offsets) is not overwritten by the generic xavier pass.
