@@ -32,6 +32,7 @@ from rfdetr.models.heads.segmentation import (
     point_sample,
 )
 from rfdetr.models.matcher import HungarianMatcher
+from rfdetr.models.part_units import strip_part_only
 from rfdetr.models.math import accuracy
 from rfdetr.utilities import box_ops
 from rfdetr.utilities.distributed import get_world_size, is_dist_avail_and_initialized
@@ -589,6 +590,7 @@ class SetCriterion(nn.Module):
         keypoint_famo: bool = False,
         keypoint_famo_lr: float = 0.025,
         keypoint_famo_gamma: float = 0.01,
+        part_unit_groups: list[list[int]] | None = None,
     ) -> None:
         """Create the criterion.
 
@@ -605,8 +607,12 @@ class SetCriterion(nn.Module):
             keypoint_famo: balance the COCO-WholeBody parts with FAMO (needs 133 ``keypoint_loss_weights``)
             keypoint_famo_lr: FAMO logit learning rate (Adam)
             keypoint_famo_gamma: FAMO logit weight decay
+            part_unit_groups: parts as ``[start, end)`` keypoint ranges when the model trains part units
+                (``keypoint_part_anchor_units``): part-only instances are removed from the targets, and the keypoint
+                loss of the model's part units (``outputs["part_units"]``) is added to the keypoint losses
         """
         super().__init__()
+        self.part_unit_groups = [[int(start), int(end)] for start, end in (part_unit_groups or [])]
         self.num_classes = num_classes
         self.matcher = matcher
         self.weight_dict = weight_dict
@@ -707,6 +713,12 @@ class SetCriterion(nn.Module):
             3.0
         """
         group_detr = self.group_detr if self.training else 1
+        part_unit_groups = getattr(self, "part_unit_groups", None)
+        if part_unit_groups:
+            # Part-only instances are not targets of the matched losses; every part unit is one more target.
+            targets = strip_part_only(targets, part_unit_groups)
+        part_units = outputs.get("part_units") if part_unit_groups else None
+        num_part_units = int(part_units["keypoints"].shape[0]) if part_units is not None else 0
         if targets and "valid" in targets[0]:
             # Fixed-size target padding: only the real rows count toward the denominator, and the
             # count is kept as a device tensor so reading it never syncs to the host.
@@ -718,7 +730,7 @@ class SetCriterion(nn.Module):
             if not self.sum_group_losses:
                 num_boxes_tensor = num_boxes_tensor * group_detr
         else:
-            num_boxes = sum(len(t["labels"]) for t in targets)
+            num_boxes = sum(len(t["labels"]) for t in targets) + num_part_units
             if not self.sum_group_losses:
                 num_boxes = num_boxes * group_detr
             num_boxes_tensor = torch.as_tensor(num_boxes, dtype=torch.float, device=self._output_device(outputs))
@@ -1629,6 +1641,62 @@ class SetCriterion(nn.Module):
             >>> criterion.forward(outputs, targets, num_boxes=1.0)
             {}
         """
+        part_unit_groups = getattr(self, "part_unit_groups", None)
+        if not part_unit_groups:
+            return self._matched_losses(outputs, targets, num_boxes)
+        # Part units: part-only instances take no part in matching; the units' own keypoint loss is added.
+        targets = strip_part_only(targets, part_unit_groups)
+        normalizer = (
+            self.num_boxes_for_targets(outputs, targets)
+            if num_boxes is None
+            else torch.as_tensor(num_boxes, dtype=torch.float, device=self._output_device(outputs))
+        )
+        losses = self._matched_losses(outputs, targets, normalizer)
+        for key, value in self._part_unit_losses(outputs, normalizer).items():
+            losses[key] = losses[key] + value
+        return losses
+
+    def _part_unit_losses(self, outputs: dict[str, Any], num_boxes: Tensor) -> dict[str, Tensor]:
+        """Keypoint loss of the model's part units, per decoder layer, under the matched keypoint losses' keys.
+
+        ``outputs["part_units"]`` holds ``pred_keypoints`` ``[L, U, K, 8]`` and the units' targets (see
+        ``LWDETR._part_unit_outputs``). A unit is predicted once, a matched person once per query group, so with
+        ``num_boxes`` counting every group the units' sum is multiplied by the group count: a unit weighs as much as
+        a person. Layers ``0..L-2`` use the auxiliary keys ``_<i>``, the last layer the plain keys; a layer whose keys
+        the matched losses did not produce is skipped.
+        """
+        units = outputs.get("part_units")
+        if units is None or "keypoints" not in self.losses:
+            return {}
+        predictions = units["pred_keypoints"]
+        num_layers = predictions.shape[0]
+        has_aux = bool(outputs.get("aux_outputs"))
+        group_scale = 1.0 if self.sum_group_losses or not self.training else float(self.group_detr)
+        losses: dict[str, Tensor] = {}
+        for layer in range(num_layers):
+            if layer < num_layers - 1 and not has_aux:
+                continue
+            suffix = "" if layer == num_layers - 1 else f"_{layer}"
+            loss_l1, loss_findable, loss_visible, loss_nll = compute_l1_keypoint_loss(
+                all_pred_keypoints=predictions[layer],
+                target_keypoints=units["keypoints"].to(predictions.device),
+                target_classes=units["labels"].to(predictions.device),
+                target_areas=units["areas"].to(predictions.device),
+                num_keypoints_per_class=self.num_keypoints_per_class,
+                keypoint_weights=self._keypoint_weights(),
+            )
+            for name, value in (("l1", loss_l1), ("findable", loss_findable), ("visible", loss_visible),
+                                ("nll", loss_nll)):
+                losses[f"loss_keypoints_{name}{suffix}"] = value.sum() * group_scale / num_boxes
+        return losses
+
+    def _matched_losses(
+        self,
+        outputs: dict[str, Any],
+        targets: list[dict[str, Tensor]],
+        num_boxes: Tensor | float | None = None,
+    ) -> dict[str, Tensor]:
+        """Losses of the matched predictions: the body of :meth:`forward` (same arguments and result)."""
         group_detr = self.group_detr if self.training else 1
         outputs_without_aux = {k: v for k, v in outputs.items() if k != "aux_outputs"}
 

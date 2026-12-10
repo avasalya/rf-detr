@@ -625,21 +625,54 @@ def load_pretrain_weights(
     incompatible = nn_model.load_state_dict(checkpoint["model"], strict=False)
     # Part branch (keypoint_part_branch): a checkpoint of the original model has no branch weights, so the branch
     # starts as a copy of the keypoint path just loaded. A checkpoint that has only some of them is broken.
+    # Part anchors (keypoint_part_anchors) add ``part_anchor_*`` weights: a checkpoint of a branch trained without
+    # anchors has none of them, and its head's last layer (absolute outputs) is reset to the zero correction.
     part_branch = getattr(nn_model, "keypoint_part_branch", None)
     if isinstance(part_branch, list) and part_branch:
-        branch_keys = [k for k in nn_model.state_dict() if nn_model.is_part_branch_parameter(k)]
-        branch_missing = [k for k in incompatible.missing_keys if nn_model.is_part_branch_parameter(k)]
-        if branch_missing and len(branch_missing) != len(branch_keys):
+        is_anchor = nn_model.is_part_anchor_parameter
+        # Part units (keypoint_part_anchor_units) add ``part_unit_*`` weights: new to every checkpoint trained
+        # without part units, where they keep their initial values.
+        is_unit = nn_model.is_part_unit_parameter
+        unit_missing = [k for k in incompatible.missing_keys if is_unit(k)]
+        if unit_missing:
+            logger.info(
+                "load_pretrain_weights: part-unit weights are new to this checkpoint and keep their initial "
+                "values: %s",
+                unit_missing,
+            )
+        branch_keys = [k for k in nn_model.state_dict() if nn_model.is_part_branch_parameter(k) and not is_unit(k)]
+        anchor_keys = [k for k in branch_keys if is_anchor(k)]
+        copy_keys = [k for k in branch_keys if not is_anchor(k)]
+        branch_missing = [
+            k for k in incompatible.missing_keys if nn_model.is_part_branch_parameter(k) and not is_unit(k)
+        ]
+        anchor_missing = [k for k in branch_missing if is_anchor(k)]
+        copy_missing = [k for k in branch_missing if not is_anchor(k)]
+        if (copy_missing and len(copy_missing) != len(copy_keys)) or (
+            anchor_missing and len(anchor_missing) != len(anchor_keys)
+        ):
             raise RuntimeError(
                 f"load_pretrain_weights: {pretrain_weights} has {len(branch_keys) - len(branch_missing)} of "
                 f"{len(branch_keys)} part-branch weights; missing e.g. {branch_missing[:3]}"
             )
-        if branch_missing:
+        if copy_missing and anchor_keys and not anchor_missing:
+            raise RuntimeError(
+                f"load_pretrain_weights: {pretrain_weights} has part-anchor weights but no part-branch weights"
+            )
+        if copy_missing:
             nn_model.sync_part_branch()
             logger.info(
                 "load_pretrain_weights: part branch (%d tensors) initialised as a copy of the loaded keypoint path.",
-                len(branch_keys),
+                len(copy_keys),
             )
+        elif anchor_missing:
+            nn_model.reset_part_anchor()
+            logger.info(
+                "load_pretrain_weights: part anchors are new to this checkpoint; the branch head's last layer and "
+                "the part-box positional query (%d tensors) start at zero.",
+                len(anchor_missing),
+            )
+        if branch_missing or unit_missing:
             incompatible = SimpleNamespace(
                 missing_keys=[k for k in incompatible.missing_keys if not nn_model.is_part_branch_parameter(k)],
                 unexpected_keys=list(incompatible.unexpected_keys),

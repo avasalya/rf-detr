@@ -778,6 +778,19 @@ class ModelConfig(BaseConfig):
     # outputs (e.g. 23..132 = the 110 face and hand points of COCO-WholeBody). Every other weight is frozen and every
     # other output stays the original model's. Empty = off.
     keypoint_part_branch: list[int] = Field(default_factory=list)
+    # Part anchors (needs keypoint_part_branch): the parts as [start, end) keypoint ranges (e.g. [[23, 91], [91, 112],
+    # [112, 133]] = face, left hand, right hand of COCO-WholeBody). The branch then runs after the original decoder,
+    # reads the feature map around the tight box of each part's original keypoints, and outputs a correction to the
+    # original keypoints. Empty = off.
+    keypoint_part_anchors: list[list[int]] = Field(default_factory=list)
+    # Part units (needs keypoint_part_anchors; training only): the branch is also trained on ground-truth part boxes,
+    # of people and of part-only instances (annotations with keypoints of one part and no person, from face / hand
+    # datasets), with a learned "no person" query in place of the person query. Part-only instances are left out of
+    # matching and of the box / class losses.
+    keypoint_part_anchor_units: bool = False
+    # Box noise of the part units' boxes: box_noise_scale of "DN-DETR: Accelerate DETR Training by Introducing Query
+    # DeNoising" (https://arxiv.org/abs/2203.01305), its default.
+    keypoint_part_anchor_noise: float = 0.4
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)

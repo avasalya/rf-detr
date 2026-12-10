@@ -52,6 +52,9 @@ class BuilderArgs(Protocol):
     cross_attn_projector_scale: list[str] | None
     grouppose_keypoint_dim_downscale: int
     keypoint_part_branch: list[int]
+    keypoint_part_anchors: list[list[int]]
+    keypoint_part_anchor_units: bool
+    keypoint_part_anchor_noise: float
     dual_projector: bool
     dual_projector_kp_only: bool
     num_keypoints_per_class: list[int]

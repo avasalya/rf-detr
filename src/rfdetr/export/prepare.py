@@ -166,7 +166,8 @@ def resolve_output_names(
 
     A backbone-only export emits one name per projector scale, followed by the cross-attention levels when the
     backbone has a separate cross-attention projector. The full detector emits ``dets``/``labels``, plus the
-    task-specific third output.
+    task-specific third output; a keypoint model with a part branch (``keypoint_part_branch``) adds
+    ``keypoints_score``.
 
     Args:
         model_config: Configuration of the model being exported.
@@ -181,6 +182,9 @@ def resolve_output_names(
         >>> config = SimpleNamespace(projector_scale=["P4"], segmentation_head=True, use_grouppose_keypoints=False)
         >>> resolve_output_names(config, backbone_only=False, backbone=None)
         ['dets', 'labels', 'masks']
+        >>> config = SimpleNamespace(segmentation_head=False, use_grouppose_keypoints=True, keypoint_part_branch=[23])
+        >>> resolve_output_names(config, backbone_only=False, backbone=None)
+        ['dets', 'labels', 'keypoints', 'keypoints_score']
     """
     if backbone_only:
         if backbone is None:
@@ -197,6 +201,9 @@ def resolve_output_names(
     if model_config.segmentation_head:
         return ["dets", "labels", "masks"]
     if model_config.use_grouppose_keypoints:
+        if getattr(model_config, "keypoint_part_branch", None):
+            # Part branch: the original model's own keypoints follow; the person score is computed from them.
+            return ["dets", "labels", "keypoints", "keypoints_score"]
         return ["dets", "labels", "keypoints"]
     return ["dets", "labels"]
 
