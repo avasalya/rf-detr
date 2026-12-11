@@ -143,6 +143,7 @@ class LWDETR(nn.Module):
         keypoint_part_anchors: list[list[int]] | None = None,
         keypoint_part_anchor_units: bool = False,
         keypoint_part_anchor_noise: float = 0.4,
+        keypoint_part_anchor_box_output: bool = False,
     ) -> None:
         """Initializes the model.
 
@@ -257,6 +258,13 @@ class LWDETR(nn.Module):
             self.keypoint_part_anchors and getattr(self.transformer, "keypoint_part_anchor_units", False)
         ):
             raise ValueError("keypoint_part_anchor_units needs keypoint_part_anchors and a transformer with part units")
+        # Box output (keypoint_part_anchor_box_output): a person's branch keypoints are decoded as a part unit's,
+        # ``part box centre + head output * part box size`` with the other channels the head output itself. The head
+        # then computes one function for people and for part units. The untrained branch (last layer zero) outputs
+        # the part box centres, not the original keypoints.
+        self.keypoint_part_anchor_box_output = bool(keypoint_part_anchor_box_output)
+        if self.keypoint_part_anchor_box_output and not self.keypoint_part_anchors:
+            raise ValueError("keypoint_part_anchor_box_output needs keypoint_part_anchors")
         if self.keypoint_decoder == "detrpose" and self.keypoint_embed is not None:
             # Share the keypoint head with the decoder for per-layer reference refinement. ``object.__setattr__``
             # keeps it out of the decoder's ``_modules`` so no duplicate state-dict keys are created.
@@ -310,8 +318,9 @@ class LWDETR(nn.Module):
     def reset_part_anchor(self) -> None:
         """Part anchors: zero the last layer of the branch head and of the part-box positional query.
 
-        The branch head outputs a correction to the original keypoints, so its start is zero; weights trained without
-        part anchors (absolute outputs) cannot be kept in that layer.
+        The branch head's output is relative to the part box (a correction to the original keypoints, or with
+        ``keypoint_part_anchor_box_output`` an offset from the box centre), so its start is zero; weights trained
+        without part anchors (outputs relative to the person box) cannot be kept in that layer.
         """
         if not self.keypoint_part_anchors or self.part_keypoint_embed is None:
             return
@@ -399,17 +408,40 @@ class LWDETR(nn.Module):
         part = self.part_keypoint_embed(keypoint_hs[..., num_keypoints:, :])
         return torch.where(self._part_route_mask, part, base), base
 
-    def _part_anchor_keypoints(self, keypoint_hs: Tensor, ref_unsigmoid: Tensor) -> tuple[Tensor, Tensor]:
+    def _part_anchor_decode(self, anchor: Tensor, correction: Tensor, boxes: Tensor) -> Tensor:
+        """Part anchors: a person's branch keypoints from the branch head's output.
+
+        Args:
+            anchor: ``[..., K, 8]`` original keypoints (x, y image-normalised).
+            correction: ``[..., K, 8]`` branch head output.
+            boxes: ``[..., K, 4]`` (cx, cy, w, h) part box of every keypoint (``part_anchor_boxes``).
+
+        Returns:
+            ``[..., K, 8]``: x, y = ``anchor + correction * box size`` and the other channels ``anchor + correction``;
+            with ``keypoint_part_anchor_box_output`` x, y = ``box centre + correction * box size`` and the other
+            channels the correction itself, as a part unit (``_part_unit_outputs``).
+        """
+        offset = correction[..., :2] * boxes[..., 2:]
+        if self.keypoint_part_anchor_box_output:
+            return torch.cat([boxes[..., :2] + offset, correction[..., 2:]], dim=-1)
+        return torch.cat([anchor[..., :2] + offset, anchor[..., 2:] + correction[..., 2:]], dim=-1)
+
+    def _part_anchor_keypoints(
+        self, keypoint_hs: Tensor, ref_unsigmoid: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
         """Part anchors: per-layer keypoints with the branch's corrections routed in, and the original ones.
 
         ``keypoint_hs`` is ``[L, B, N, 2K, C]`` (original tokens, then the branch's). The anchor is the original
         model's final (last-layer) keypoint output, detached. For the branch's keypoints, every layer outputs
-        ``anchor_xy + correction_xy * part_box_wh`` and ``anchor_other + correction_other`` (channels 2-6); channel 7
-        and every other keypoint stay the original head's own per-layer output.
+        ``anchor_xy + correction_xy * part_box_wh`` and ``anchor_other + correction_other`` (channels 2-6), or with
+        ``keypoint_part_anchor_box_output`` the part unit's decoding (see ``_part_anchor_decode``); channel 7 and
+        every other keypoint stay the original head's own per-layer output.
 
         Returns:
-            ``(keypoints, score_keypoints)``: ``[L, B, N, ...]`` per-layer keypoints in the class-padded layout, and
-            the original model's last-layer keypoints in the same layout (see ``pred_keypoints_score``).
+            ``(keypoints, score_keypoints, match_keypoints)``: ``[L, B, N, ...]`` per-layer keypoints in the
+            class-padded layout; the original model's last-layer keypoints in the same layout (see
+            ``pred_keypoints_score``); and, with ``keypoint_part_anchor_box_output``, the original model's per-layer
+            keypoints ``[L, B, N, ...]`` (detached) the matcher uses (``pred_keypoints_match``), else ``None``.
         """
         assert self.keypoint_embed is not None and self.part_keypoint_embed is not None
         num_keypoints = keypoint_hs.shape[-2] // 2
@@ -422,15 +454,21 @@ class LWDETR(nn.Module):
         original = torch.cat([base[..., :2] * ref_wh + ref_xy, base[..., 2:]], dim=-1)  # [L, B, N, K, 8]
         anchor = original[-1].detach()  # [B, N, K, 8]
         boxes = part_anchor_boxes(anchor[..., :2], ref_unsigmoid[-1], self.keypoint_part_anchors)  # [B, N, K, 4]
-        corrected = torch.cat(
-            [anchor[..., :2] + correction[..., :2] * boxes[..., 2:], anchor[..., 2:] + correction[..., 2:]], dim=-1
-        )
+        corrected = self._part_anchor_decode(anchor, correction, boxes)
         routed = torch.where(self._part_route_mask, corrected.to(original.dtype), original)
         keypoints = torch.stack(
             [self._format_keypoint_output(layer, layer.shape[0], layer.shape[1]) for layer in routed], dim=0
         )
         score_keypoints = self._format_keypoint_output(anchor, anchor.shape[0], anchor.shape[1])
-        return keypoints, score_keypoints
+        match_keypoints = None
+        if self.keypoint_part_anchor_box_output:
+            # An untrained branch puts its keypoints at the part box centres; matching by them would differ from the
+            # original model's. The matcher gets the original keypoints of every layer.
+            match_keypoints = torch.stack(
+                [self._format_keypoint_output(layer, layer.shape[0], layer.shape[1]) for layer in original.detach()],
+                dim=0,
+            )
+        return keypoints, score_keypoints, match_keypoints
 
     def _decode_keypoint_delta(self, delta: Tensor, ref_unsigmoid: Tensor, kp_ref_offsets: Tensor | None) -> Tensor:
         """Keypoint head output ``[L, B, N, K, 8]`` -> per-layer keypoints in the class-padded layout.
@@ -789,6 +827,7 @@ class LWDETR(nn.Module):
             outputs_class = self.class_embed(hs)
             outputs_keypoints = None
             score_keypoints = None  # part branch: the original model's keypoints, for the person score
+            match_keypoints = None  # part anchors with box output: the original model's keypoints, for the matcher
             pose_logits = pose_valid = None
             if pose_out is not None:
                 outputs_class, outputs_keypoints, pose_logits, pose_valid = self._detrpose_v2_layer_outputs(
@@ -801,7 +840,9 @@ class LWDETR(nn.Module):
 
                 original_delta = None
                 if self.keypoint_part_anchors and self.part_branch_route:
-                    outputs_keypoints, score_keypoints = self._part_anchor_keypoints(keypoint_hs, ref_unsigmoid)
+                    outputs_keypoints, score_keypoints, match_keypoints = self._part_anchor_keypoints(
+                        keypoint_hs, ref_unsigmoid
+                    )
                 else:
                     outputs_keypoints_delta, original_delta = self._keypoint_head_delta(keypoint_hs)
                     outputs_keypoints = self._decode_keypoint_delta(
@@ -836,6 +877,10 @@ class LWDETR(nn.Module):
                     outputs_masks if self.segmentation_head is not None else None,
                     outputs_keypoints,
                 )
+            if match_keypoints is not None:
+                out["pred_keypoints_match"] = match_keypoints[-1]
+                for aux, layer_keypoints in zip(out.get("aux_outputs", []), match_keypoints[:-1]):
+                    aux["pred_keypoints_match"] = layer_keypoints
             if pose_out is not None and pose_logits is not None and pose_valid is not None:
                 out["pose_logits"] = pose_logits[-1]
                 out["pose_valid"] = pose_valid
@@ -1147,8 +1192,8 @@ class LWDETR(nn.Module):
                         original_xy = (original_delta[..., :2].flatten(-2) * ref_wh + ref_xy).view(delta_xy.shape)
                         outputs_score_keypoints = torch.cat([original_xy, original_delta[..., 2:]], dim=-1)
                     if self.keypoint_part_anchors:
-                        # Part anchors: the branch output is a correction to the original keypoints (as
-                        # ``_part_anchor_keypoints``; one layer, so the anchor is this layer's original output).
+                        # Part anchors: the branch output is decoded against the original keypoints' part boxes
+                        # (as ``_part_anchor_keypoints``; one layer, so the anchor is this layer's original output).
                         anchor_boxes = outputs_score_keypoints
                         box_reference = ref_unsigmoid
                         if anchor_boxes.dim() == 5:
@@ -1157,13 +1202,7 @@ class LWDETR(nn.Module):
                         assert self.part_keypoint_embed is not None
                         num_keypoints = keypoint_hs.shape[-2] // 2
                         correction = self.part_keypoint_embed(keypoint_hs[..., num_keypoints:, :])
-                        corrected = torch.cat(
-                            [
-                                outputs_score_keypoints[..., :2] + correction[..., :2] * boxes[..., 2:],
-                                outputs_score_keypoints[..., 2:] + correction[..., 2:],
-                            ],
-                            dim=-1,
-                        )
+                        corrected = self._part_anchor_decode(outputs_score_keypoints, correction, boxes)
                         outputs_keypoints = torch.where(self._part_route_mask, corrected, outputs_score_keypoints)
                     if outputs_score_keypoints.dim() == 5:
                         outputs_score_keypoints = outputs_score_keypoints[-1]
@@ -1364,6 +1403,7 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         keypoint_part_anchors=getattr(args, "keypoint_part_anchors", None),
         keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
         keypoint_part_anchor_noise=getattr(args, "keypoint_part_anchor_noise", 0.4),
+        keypoint_part_anchor_box_output=getattr(args, "keypoint_part_anchor_box_output", False),
     )
     return model
 

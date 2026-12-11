@@ -168,6 +168,7 @@ def _model(
     transformer: MagicMock,
     part_anchors: list[list[int]] | None = None,
     part_units: bool = False,
+    box_output: bool = False,
 ) -> LWDETR:
     """LWDETR around a mocked backbone / transformer with a randomised keypoint head, in eval mode.
 
@@ -202,6 +203,7 @@ def _model(
         keypoint_part_anchors=part_anchors,
         keypoint_part_anchor_units=part_units,
         keypoint_part_anchor_noise=0.0,
+        keypoint_part_anchor_box_output=box_output,
     ).eval()
     assert model.keypoint_embed is not None
     for layer in model.keypoint_embed.layers:
@@ -235,7 +237,7 @@ def _transformer_mock(keypoint_tokens: int) -> MagicMock:
 
 
 def _outputs(
-    trained_branch: bool, part_anchors: list[list[int]] | None = None
+    trained_branch: bool, part_anchors: list[list[int]] | None = None, box_output: bool = False
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], LWDETR]:
     """``(original model's output, part-branch model's output, part-branch model)`` on the same decoder states.
 
@@ -248,6 +250,9 @@ def _outputs(
         >>> plain, routed, _ = _outputs(trained_branch=False, part_anchors=PART_ANCHORS)
         >>> torch.equal(plain["pred_keypoints"], routed["pred_keypoints"])
         True
+        >>> plain, routed, _ = _outputs(trained_branch=False, part_anchors=PART_ANCHORS, box_output=True)
+        >>> torch.equal(plain["pred_keypoints"], routed["pred_keypoints"])
+        False
     """
     plain_transformer = _transformer_mock(NUM_KEYPOINTS)
     branch_transformer = _transformer_mock(2 * NUM_KEYPOINTS)
@@ -255,7 +260,7 @@ def _outputs(
     values[4] = torch.cat([plain_transformer.return_value[4], values[4][:, :, :, NUM_KEYPOINTS:]], dim=3)
     branch_transformer.return_value = tuple(values)
     plain_model = _model(None, plain_transformer)
-    branch_model = _model(BRANCH_KEYPOINTS, branch_transformer, part_anchors)
+    branch_model = _model(BRANCH_KEYPOINTS, branch_transformer, part_anchors, box_output=box_output)
     assert branch_model.keypoint_embed is not None and plain_model.keypoint_embed is not None
     branch_model.keypoint_embed.load_state_dict(plain_model.keypoint_embed.state_dict())
     branch_model.class_embed.load_state_dict(plain_model.class_embed.state_dict())
@@ -546,6 +551,81 @@ class TestModelPartAnchors:
         """Every keypoint of a part must be one the branch outputs."""
         with pytest.raises(ValueError, match="keypoint_part_anchors"):
             _model(BRANCH_KEYPOINTS, _transformer_mock(2 * NUM_KEYPOINTS), [[1, 4]])
+
+
+class TestModelPartAnchorBoxOutput:
+    """``keypoint_part_anchor_box_output``: a person's branch keypoints are decoded as a part unit's."""
+
+    def test_untrained_branch_outputs_the_part_box_centres(self) -> None:
+        """Zero head output: x, y of a part's keypoints are its box centre, channels 2-6 are zero; the rest is the
+        original model's."""
+        plain, routed, model = _outputs(trained_branch=False, part_anchors=PART_ANCHORS, box_output=True)
+        person_boxes = model.transformer.return_value[1][-1]
+        boxes = part_anchor_boxes(plain["pred_keypoints"][..., :2], person_boxes, PART_ANCHORS)
+        keypoints = routed["pred_keypoints"]
+        torch.testing.assert_close(keypoints[:, :, BRANCH_KEYPOINTS, :2], boxes[:, :, BRANCH_KEYPOINTS, :2])
+        assert not bool(keypoints[:, :, BRANCH_KEYPOINTS, 2:7].any())
+        others = [index for index in range(NUM_KEYPOINTS) if index not in BRANCH_KEYPOINTS]
+        assert torch.equal(keypoints[:, :, others], plain["pred_keypoints"][:, :, others])
+        assert torch.equal(keypoints[..., 7], plain["pred_keypoints"][..., 7])
+        assert torch.equal(routed["pred_logits"], plain["pred_logits"])
+        assert torch.equal(routed["pred_boxes"], plain["pred_boxes"])
+        assert torch.equal(routed["pred_keypoints_score"], plain["pred_keypoints"])
+
+    def test_head_output_is_decoded_as_a_part_unit(self) -> None:
+        """A constant head output ``c``: x, y = part box centre + ``c * part box size``, the other channels ``c``
+        (the decoding of ``LWDETR._part_unit_outputs``); the original keypoint is not added."""
+        plain, _, model = _outputs(trained_branch=False, part_anchors=PART_ANCHORS, box_output=True)
+        assert model.part_keypoint_embed is not None
+        with torch.no_grad():
+            model.part_keypoint_embed.layers[-1].bias.fill_(0.25)
+            routed = model(torch.ones(2, 3, 8, 8))
+        person_boxes = model.transformer.return_value[1][-1]
+        boxes = part_anchor_boxes(plain["pred_keypoints"][..., :2], person_boxes, PART_ANCHORS)[:, :, BRANCH_KEYPOINTS]
+        keypoints = routed["pred_keypoints"][:, :, BRANCH_KEYPOINTS]
+        torch.testing.assert_close(keypoints[..., :2], boxes[..., :2] + 0.25 * boxes[..., 2:])
+        torch.testing.assert_close(keypoints[..., 2:7], torch.full_like(keypoints[..., 2:7], 0.25))
+        aux = routed["aux_outputs"][0]["pred_keypoints"][:, :, BRANCH_KEYPOINTS]
+        torch.testing.assert_close(aux[..., :2], boxes[..., :2] + 0.25 * boxes[..., 2:])
+
+    def test_only_branch_trains(self) -> None:
+        """A keypoint loss reaches the branch head only; the part boxes carry no gradient."""
+        _, _, model = _outputs(trained_branch=True, part_anchors=PART_ANCHORS, box_output=True)
+        model(torch.ones(2, 3, 8, 8))["pred_keypoints"][:, :, BRANCH_KEYPOINTS, :2].sum().backward()
+        assert model.part_keypoint_embed is not None and model.keypoint_embed is not None
+        assert model.part_keypoint_embed.layers[0].weight.grad is not None
+        assert model.keypoint_embed.layers[0].weight.grad is None
+
+    @pytest.mark.parametrize("trained_branch", [False, True])
+    def test_export_matches_forward(self, trained_branch: bool) -> None:
+        """``forward_export`` decodes the branch keypoints as ``forward`` does."""
+        _, routed, model = _outputs(trained_branch=trained_branch, part_anchors=PART_ANCHORS, box_output=True)
+        values = model.transformer.return_value
+        model.backbone.return_value = ([torch.zeros(2, HIDDEN, 4, 4)], None, [torch.zeros(2, HIDDEN, 4, 4)], None)
+        model.transformer.return_value = (values[0][-1], values[1][-1], values[2], values[3], values[4][-1], values[5],
+                                          values[6], None)
+        with torch.no_grad():
+            exported = model.forward_export(torch.ones(2, 3, 8, 8))
+        torch.testing.assert_close(exported[1], routed["pred_logits"])
+        torch.testing.assert_close(exported[2], routed["pred_keypoints"])
+        torch.testing.assert_close(exported[3], routed["pred_keypoints_score"])
+
+    def test_matcher_gets_the_original_keypoints(self) -> None:
+        """``pred_keypoints_match`` holds the original model's keypoints of every layer; without box output it is
+        absent."""
+        plain, routed, _ = _outputs(trained_branch=True, part_anchors=PART_ANCHORS, box_output=True)
+        assert torch.equal(routed["pred_keypoints_match"], plain["pred_keypoints"])
+        assert torch.equal(
+            routed["aux_outputs"][0]["pred_keypoints_match"], plain["aux_outputs"][0]["pred_keypoints"]
+        )
+        assert not routed["pred_keypoints_match"].requires_grad
+        _, anchored, _ = _outputs(trained_branch=True, part_anchors=PART_ANCHORS)
+        assert "pred_keypoints_match" not in anchored and "pred_keypoints_match" not in anchored["aux_outputs"][0]
+
+    def test_box_output_needs_anchors(self) -> None:
+        """The box output is defined on top of part anchors."""
+        with pytest.raises(ValueError, match="keypoint_part_anchor_box_output"):
+            _model(BRANCH_KEYPOINTS, _transformer_mock(2 * NUM_KEYPOINTS), box_output=True)
 
 
 def _unit_boxes() -> list[torch.Tensor | None]:

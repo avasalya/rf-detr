@@ -55,6 +55,7 @@ class BuilderArgs(Protocol):
     keypoint_part_anchors: list[list[int]]
     keypoint_part_anchor_units: bool
     keypoint_part_anchor_noise: float
+    keypoint_part_anchor_box_output: bool
     dual_projector: bool
     dual_projector_kp_only: bool
     num_keypoints_per_class: list[int]

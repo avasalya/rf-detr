@@ -1087,8 +1087,11 @@ class HungarianMatcher(nn.Module):
 
         if keypoints_present and tgt_keypoints is not None:
             target_areas = tgt_bbox[:, 2] * tgt_bbox[:, 3]
+            # ``pred_keypoints_match`` (part anchors with box output): the original model's keypoints. Matching then
+            # stays the original model's own; the branch's keypoints do not decide which query is trained.
+            match_keypoints = outputs.get("pred_keypoints_match", outputs["pred_keypoints"])
             cost_l1, cost_findable, cost_visible, cost_nll = compute_keypoint_matching_cost(
-                all_pred_keypoints=outputs["pred_keypoints"],
+                all_pred_keypoints=match_keypoints,
                 target_keypoints=tgt_keypoints,
                 target_classes=tgt_ids,
                 target_areas=target_areas,
@@ -1100,7 +1103,7 @@ class HungarianMatcher(nn.Module):
             cost_nll = cost_nll.flatten(0, 1)
             cost_oks = None
             if self.cost_oks > 0 and self.keypoint_oks_sigmas is not None:
-                pred_xy = outputs["pred_keypoints"].flatten(0, 1)[..., : tgt_keypoints.shape[1], :2].float()
+                pred_xy = match_keypoints.flatten(0, 1)[..., : tgt_keypoints.shape[1], :2].float()
                 sigmas = pred_xy.new_tensor(self.keypoint_oks_sigmas)[: tgt_keypoints.shape[1]]
                 weights = (
                     pred_xy.new_tensor(self.keypoint_oks_weights)[: tgt_keypoints.shape[1]]

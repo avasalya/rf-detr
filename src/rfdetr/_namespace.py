@@ -63,6 +63,7 @@ _MC_NAMESPACE_FIELDS = {
     "keypoint_part_anchors",
     "keypoint_part_anchor_units",
     "keypoint_part_anchor_noise",
+    "keypoint_part_anchor_box_output",
     "dual_projector",
     "dual_projector_kp_only",
     "num_keypoints_per_class",

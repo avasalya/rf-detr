@@ -56,6 +56,35 @@ def test_matcher_keypoint_cost_list_of_dicts_targets() -> None:
     assert matched_targets.tolist() == [0]
 
 
+def test_matcher_uses_match_keypoints_when_given() -> None:
+    """``pred_keypoints_match`` replaces ``pred_keypoints`` in the keypoint matching cost."""
+    matcher = HungarianMatcher(
+        cost_class=0.0,
+        cost_bbox=1.0,
+        cost_giou=0.0,
+        num_keypoints_per_class=[1],
+        keypoint_l1_loss_coef=10.0,
+        keypoint_findable_loss_coef=0.0,
+        keypoint_visible_loss_coef=0.0,
+        keypoint_nll_loss_coef=0.0,
+    )
+    outputs = _base_outputs()
+    # By ``pred_keypoints`` query 1 is on the target; by ``pred_keypoints_match`` query 0 is.
+    outputs["pred_keypoints"] = torch.zeros((1, 2, 1, 8), dtype=torch.float32)
+    outputs["pred_keypoints"][0, 1, 0, :2] = torch.tensor([0.5, 0.5], dtype=torch.float32)
+    targets = [
+        {
+            "labels": torch.tensor([0], dtype=torch.int64),
+            "boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2]], dtype=torch.float32),
+            "keypoints": torch.tensor([[[0.5, 0.5, 2.0]]], dtype=torch.float32),
+        }
+    ]
+    assert matcher(outputs, targets)[0][0].tolist() == [1]
+    outputs["pred_keypoints_match"] = torch.zeros((1, 2, 1, 8), dtype=torch.float32)
+    outputs["pred_keypoints_match"][0, 0, 0, :2] = torch.tensor([0.5, 0.5], dtype=torch.float32)
+    assert matcher(outputs, targets)[0][0].tolist() == [0]
+
+
 def test_matcher_keypoint_cost_coefficients_off() -> None:
     """Zero keypoint coefficients should preserve non-keypoint matching behavior."""
     base_matcher = HungarianMatcher(cost_class=1.0, cost_bbox=1.0, cost_giou=1.0)

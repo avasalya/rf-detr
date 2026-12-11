@@ -791,6 +791,10 @@ class ModelConfig(BaseConfig):
     # Box noise of the part units' boxes: box_noise_scale of "DN-DETR: Accelerate DETR Training by Introducing Query
     # DeNoising" (https://arxiv.org/abs/2203.01305), its default.
     keypoint_part_anchor_noise: float = 0.4
+    # Box output (needs keypoint_part_anchors): a person's branch keypoints are "part box centre + head output * part
+    # box size" (other channels: the head output), the same function the part units train, so what the units learn is
+    # what runs at inference. False: "original keypoint + head output * part box size" (a correction).
+    keypoint_part_anchor_box_output: bool = False
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
