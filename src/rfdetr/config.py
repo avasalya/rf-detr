@@ -795,6 +795,11 @@ class ModelConfig(BaseConfig):
     # box size" (other channels: the head output), the same function the part units train, so what the units learn is
     # what runs at inference. False: "original keypoint + head output * part box size" (a correction).
     keypoint_part_anchor_box_output: bool = False
+    # Part fine map (needs keypoint_part_anchors): the branch reads its own feature map at this stride (8 or 4) in
+    # place of the frozen model's stride-12 map. The map is built beside the frozen backbone from a few convolutions
+    # on the input image and the frozen map resized, after the Spatial Tuning Adapter of "Real-Time Object Detection
+    # Meets DINOv3" (https://arxiv.org/abs/2509.20787). 0 = off.
+    keypoint_part_fine_stride: Literal[0, 4, 8] = 0
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)

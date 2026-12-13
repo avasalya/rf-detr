@@ -144,6 +144,7 @@ class LWDETR(nn.Module):
         keypoint_part_anchor_units: bool = False,
         keypoint_part_anchor_noise: float = 0.4,
         keypoint_part_anchor_box_output: bool = False,
+        keypoint_part_fine_stride: int = 0,
     ) -> None:
         """Initializes the model.
 
@@ -265,6 +266,12 @@ class LWDETR(nn.Module):
         self.keypoint_part_anchor_box_output = bool(keypoint_part_anchor_box_output)
         if self.keypoint_part_anchor_box_output and not self.keypoint_part_anchors:
             raise ValueError("keypoint_part_anchor_box_output needs keypoint_part_anchors")
+        # Part fine map (keypoint_part_fine_stride = 8 or 4, 0 = off): the part branch reads a finer map built from
+        # the input image and the frozen model's map (``rfdetr.models.part_fine_map``); the transformer owns it and
+        # gets the images from ``forward``.
+        self.keypoint_part_fine_stride = int(keypoint_part_fine_stride)
+        if self.keypoint_part_fine_stride and getattr(self.transformer, "part_fine_map", None) is None:
+            raise ValueError("keypoint_part_fine_stride needs keypoint_part_anchors and a transformer with a fine map")
         if self.keypoint_decoder == "detrpose" and self.keypoint_embed is not None:
             # Share the keypoint head with the decoder for per-layer reference refinement. ``object.__setattr__``
             # keeps it out of the decoder's ``_modules`` so no duplicate state-dict keys are created.
@@ -340,6 +347,11 @@ class LWDETR(nn.Module):
     def is_part_unit_parameter(name: str) -> bool:
         """True for a parameter / state-dict key that exists only with part units (``part_unit_*``)."""
         return any(component.startswith("part_unit") for component in name.split("."))
+
+    @staticmethod
+    def is_part_fine_parameter(name: str) -> bool:
+        """True for a parameter / state-dict key that exists only with the part fine map (``part_fine_*``)."""
+        return any(component.startswith("part_fine") for component in name.split("."))
 
     def _part_unit_outputs(self, unit_tokens: list[Tensor | None], units: PartUnits) -> dict[str, Tensor] | None:
         """Part units: per-layer keypoints of the valid units, with their targets.
@@ -782,6 +794,9 @@ class LWDETR(nn.Module):
         transformer_kwargs: dict[str, Any] = {}
         if part_units is not None:
             transformer_kwargs["part_unit_boxes"] = part_units.boxes
+        if self.keypoint_part_fine_stride:
+            transformer_kwargs["part_image"] = samples.tensors
+            transformer_kwargs["part_image_mask"] = samples.mask
 
         transformer_outputs = self.transformer(
             srcs,
@@ -1139,6 +1154,7 @@ class LWDETR(nn.Module):
             refpoint_embed_weight,
             query_feat_weight,
             cross_attn_srcs=cross_attn_srcs,
+            part_image=tensors if self.keypoint_part_fine_stride else None,
         )
         if self.pose_stream_enabled:
             return self._forward_export_detrpose_v2(transformer_outputs)
@@ -1404,6 +1420,7 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
         keypoint_part_anchor_noise=getattr(args, "keypoint_part_anchor_noise", 0.4),
         keypoint_part_anchor_box_output=getattr(args, "keypoint_part_anchor_box_output", False),
+        keypoint_part_fine_stride=getattr(args, "keypoint_part_fine_stride", 0),
     )
     return model
 

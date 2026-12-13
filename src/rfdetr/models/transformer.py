@@ -35,6 +35,7 @@ from rfdetr.models.heads.detrpose_v2 import DETRPoseV2Stream
 from rfdetr.models.heads.keypoints import ConditionalQueryInitializer, KeypointGate
 from rfdetr.models.math import MLP
 from rfdetr.models.ops.modules import MSDeformAttn
+from rfdetr.models.part_fine_map import PartFineMap, PartMemory
 from rfdetr.utilities.compiler import is_compiling
 from rfdetr.utilities.logger import get_logger
 
@@ -309,6 +310,7 @@ class Transformer(nn.Module):
         keypoint_part_branch: bool = False,
         keypoint_part_anchors: Sequence[Sequence[int]] | None = None,
         keypoint_part_anchor_units: bool = False,
+        keypoint_part_fine_stride: int = 0,
     ) -> None:
         super().__init__()
         self.encoder = None
@@ -478,6 +480,16 @@ class Transformer(nn.Module):
         self.part_unit_no_person: nn.Parameter | None = None
         if keypoint_part_anchor_units:
             self.part_unit_no_person = nn.Parameter(torch.empty(d_model).normal_(std=0.02))
+        # Part fine map (needs part anchors): the part branch reads a stride-8 or stride-4 map built beside the
+        # frozen backbone, in place of the frozen model's map (see ``rfdetr.models.part_fine_map``). Built after
+        # ``_reset_parameters``, which would overwrite its start state. 0 = off.
+        self.part_fine_map: PartFineMap | None = None
+        if keypoint_part_fine_stride:
+            if not part_anchors:
+                raise ValueError("keypoint_part_fine_stride needs keypoint_part_anchors")
+            if num_feature_levels != 1:
+                raise ValueError("keypoint_part_fine_stride needs a single feature level (num_feature_levels=1)")
+            self.part_fine_map = PartFineMap(d_model, int(keypoint_part_fine_stride))
 
         self._export = False
         self._cuda_graph_spatial_shapes: dict[tuple[torch.device, tuple[tuple[int, int], ...]], Tensor] | None = None
@@ -603,6 +615,72 @@ class Transformer(nn.Module):
         groups = state["groups"]
         box_tgt = output.reshape(bs * groups, total // groups, dim)  # batch-major groups, as the pose tokens
         return self.pose_stream.step(state, layer_id, box_tgt).reshape(bs, total, dim)
+
+    def _spatial_shapes(self, srcs: Sequence[Tensor], spatial_shapes_hw: list[tuple[int, int]]) -> Tensor:
+        """Per-level ``(H, W)`` of ``srcs`` as a ``[L, 2]`` long tensor, in the form the execution mode needs.
+
+        See the comment at the call in ``forward`` for why each mode has its own form.
+        """
+        if self._cuda_graph_spatial_shapes is not None:
+            spatial_key = (srcs[0].device, tuple(spatial_shapes_hw))
+            spatial_shapes = self._cuda_graph_spatial_shapes.get(spatial_key)
+            if spatial_shapes is None:
+                spatial_shapes = torch.as_tensor(spatial_shapes_hw, device=srcs[0].device, dtype=torch.long)
+                self._cuda_graph_spatial_shapes[spatial_key] = spatial_shapes
+            return spatial_shapes
+        # Export must precede compile: non-strict export sets both flags; compile alone does not set is_exporting().
+        if getattr(torch.compiler, "is_exporting", _tracer_absent)():
+            return torch.as_tensor(spatial_shapes_hw, device=srcs[0].device, dtype=torch.long)
+        if is_compiling():
+            return torch.stack(
+                [
+                    torch.stack([torch.scalar_tensor(size, dtype=torch.long, device=srcs[0].device) for size in hw])
+                    for hw in spatial_shapes_hw
+                ]
+            )
+        return torch.stack([torch._shape_as_tensor(src)[2:4] for src in srcs]).to(
+            device=srcs[0].device, dtype=torch.long
+        )
+
+    def _part_memory(
+        self,
+        srcs: Sequence[Tensor],
+        cross_attn_srcs: Sequence[Tensor] | None,
+        part_image: Tensor | None,
+        part_image_mask: Tensor | None,
+        padded: bool,
+    ) -> PartMemory | None:
+        """Part fine map: what the part branch reads in place of the frozen map; ``None`` without a fine map.
+
+        The semantic input is the map the keypoint blocks read: the second projector's when there is one, else the
+        decoder's. ``padded`` says whether the batch has padding masks (False in export).
+        """
+        if self.part_fine_map is None:
+            return None
+        if part_image is None:
+            raise ValueError("keypoint_part_fine_stride: the transformer needs the input images (part_image)")
+        semantic = cross_attn_srcs[0] if cross_attn_srcs is not None else srcs[0]
+        fine = self.part_fine_map(part_image, getattr(semantic, "tensors", semantic))
+        _, _, height, width = fine.shape
+        spatial_shapes_hw = [(height, width)]
+        spatial_shapes = self._spatial_shapes([fine], spatial_shapes_hw)
+        key_padding_mask: Tensor | None = None
+        valid_ratios: Tensor | None = None
+        if padded:
+            if part_image_mask is None:
+                raise ValueError("keypoint_part_fine_stride: padded batches need the images' mask (part_image_mask)")
+            # The backbone's rule for a feature map's mask: nearest resize of the image mask.
+            mask = F.interpolate(part_image_mask[None].float(), size=(height, width)).to(torch.bool)[0]
+            key_padding_mask = mask.flatten(1)
+            valid_ratios = self.get_valid_ratio(mask)[:, None].to(fine.dtype)
+        return PartMemory(
+            memory=fine.flatten(2).transpose(1, 2).contiguous(),
+            spatial_shapes=spatial_shapes,
+            spatial_shapes_hw=spatial_shapes_hw,
+            level_start_index=spatial_shapes.new_zeros((1,)),
+            key_padding_mask=key_padding_mask,
+            valid_ratios=valid_ratios,
+        )
 
     def get_valid_ratio(self, mask: Tensor) -> Tensor:
         _, height, width = mask.shape
@@ -843,6 +921,8 @@ class Transformer(nn.Module):
         targets: list[dict[str, Tensor]] | None = None,
         image_size: tuple[int, int] | None = None,
         part_unit_boxes: Sequence[Tensor | None] | None = None,
+        part_image: Tensor | None = None,
+        part_image_mask: Tensor | None = None,
     ) -> tuple[Any, ...]:
         """Flatten the multi-scale features, run the two-stage query selection, then the decoder.
 
@@ -857,6 +937,8 @@ class Transformer(nn.Module):
             image_size: Input ``(H, W)`` in pixels (``detrpose_v2`` CDN noise scale).
             part_unit_boxes: Part units (training, ``keypoint_part_anchor_units``): per part, ``[B, M, 4]`` boxes or
                 ``None`` (see ``rfdetr.models.part_units.PartUnits.boxes``).
+            part_image: Part fine map (``keypoint_part_fine_stride``): the input images ``(bs, 3, H, W)``.
+            part_image_mask: Part fine map: the images' padding mask ``(bs, H, W)``; ``None`` when ``masks`` is.
 
         Returns:
             ``(hs, references, memory_ts, boxes_ts)``, followed by ``(keypoint_hs, enc_kp_predictions,
@@ -926,26 +1008,7 @@ class Transformer(nn.Module):
         # on 2.2); is_exporting() is absent below 2.7, so its probe is always False there and a strict
         # torch.export reports is_compiling() instead, taking the stacked-0-d branch for the same values —
         # is_exporting() implies is_compiling(), not the reverse.
-        if self._cuda_graph_spatial_shapes is not None:
-            spatial_key = (srcs[0].device, tuple(spatial_shapes_hw))
-            spatial_shapes = self._cuda_graph_spatial_shapes.get(spatial_key)
-            if spatial_shapes is None:
-                spatial_shapes = torch.as_tensor(spatial_shapes_hw, device=srcs[0].device, dtype=torch.long)
-                self._cuda_graph_spatial_shapes[spatial_key] = spatial_shapes
-        # Export must precede compile: non-strict export sets both flags; compile alone does not set is_exporting().
-        elif getattr(torch.compiler, "is_exporting", _tracer_absent)():
-            spatial_shapes = torch.as_tensor(spatial_shapes_hw, device=srcs[0].device, dtype=torch.long)
-        elif is_compiling():
-            spatial_shapes = torch.stack(
-                [
-                    torch.stack([torch.scalar_tensor(size, dtype=torch.long, device=srcs[0].device) for size in hw])
-                    for hw in spatial_shapes_hw
-                ]
-            )
-        else:
-            spatial_shapes = torch.stack([torch._shape_as_tensor(src)[2:4] for src in srcs]).to(
-                device=srcs[0].device, dtype=torch.long
-            )
+        spatial_shapes = self._spatial_shapes(srcs, spatial_shapes_hw)
         level_start_index = torch.cat((spatial_shapes.new_zeros((1,)), spatial_shapes.prod(1).cumsum(0)[:-1]))
 
         # Flatten optional dual-projector features for keypoint-specific cross-attention.
@@ -1182,6 +1245,7 @@ class Transformer(nn.Module):
                 kp_cross_attn_memory=kp_cross_attn_memory,
                 part_unit_boxes=part_unit_boxes if run_part_units else None,
                 part_unit_queries=part_unit_queries,
+                part_memory=self._part_memory(srcs, cross_attn_srcs, part_image, part_image_mask, masks is not None),
                 pose_step=(
                     (lambda layer_id, output: self._pose_step(pose_state, layer_id, output))
                     if pose_state is not None
@@ -1628,6 +1692,7 @@ class TransformerDecoder(nn.Module):
         pose_step: Callable[[int, Tensor], Tensor] | None = None,
         part_unit_boxes: Sequence[Tensor | None] | None = None,
         part_unit_queries: tuple[Tensor, Tensor] | None = None,
+        part_memory: PartMemory | None = None,
     ) -> Tensor | tuple[Any, ...]:
         assert refpoints_unsigmoid is not None
         if pose_step is not None and self.enable_keypoint_processing:
@@ -1785,6 +1850,17 @@ class TransformerDecoder(nn.Module):
                 assert self.norm is not None
                 intermediate.append(self.norm(output))
 
+        # What the part branch reads: the frozen model's map, or its own fine map (``keypoint_part_fine_stride``).
+        part_read: tuple[Any, ...] = (
+            valid_ratios, memory, kp_cross_attn_memory, spatial_shapes, spatial_shapes_hw, level_start_index,
+            memory_key_padding_mask,
+        )
+        if part_memory is not None:
+            part_read = (
+                part_memory.valid_ratios, part_memory.memory, None, part_memory.spatial_shapes,
+                part_memory.spatial_shapes_hw, part_memory.level_start_index, part_memory.key_padding_mask,
+            )
+
         if self.part_anchor_groups and self.enable_keypoint_processing:
             assert part_keypoint_tgt is not None and keypoint_tgt is not None and query_pos is not None
             part_keypoints = self._part_anchor_pass(
@@ -1793,13 +1869,7 @@ class TransformerDecoder(nn.Module):
                 part_person_queries,
                 query_pos,
                 obj_center,
-                valid_ratios,
-                memory,
-                kp_cross_attn_memory,
-                spatial_shapes,
-                spatial_shapes_hw,
-                level_start_index,
-                memory_key_padding_mask,
+                *part_read,
             )
             # Same layout as the plain part branch: [K original + K branch] on the keypoint axis, per layer.
             intermediate_keypoints = [
@@ -1845,13 +1915,7 @@ class TransformerDecoder(nn.Module):
                         part_unit_boxes,
                         part_unit_queries[0],
                         part_unit_queries[1],
-                        valid_ratios,
-                        memory,
-                        kp_cross_attn_memory,
-                        spatial_shapes,
-                        spatial_shapes_hw,
-                        level_start_index,
-                        memory_key_padding_mask,
+                        *part_read,
                     )
                 )
 
@@ -2445,6 +2509,7 @@ def build_transformer(args: BuilderArgs) -> Transformer:
         keypoint_part_branch=bool(getattr(args, "keypoint_part_branch", None)),
         keypoint_part_anchors=getattr(args, "keypoint_part_anchors", None),
         keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
+        keypoint_part_fine_stride=getattr(args, "keypoint_part_fine_stride", 0),
     )
 
 

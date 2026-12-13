@@ -640,11 +640,27 @@ def load_pretrain_weights(
                 "values: %s",
                 unit_missing,
             )
-        branch_keys = [k for k in nn_model.state_dict() if nn_model.is_part_branch_parameter(k) and not is_unit(k)]
+        # Part fine map (keypoint_part_fine_stride) adds ``part_fine_*`` weights: new to every checkpoint trained
+        # without it, where they keep their start state (the fine map is then the frozen map resized).
+        is_fine = nn_model.is_part_fine_parameter
+        fine_missing = [k for k in incompatible.missing_keys if is_fine(k)]
+        if fine_missing:
+            logger.info(
+                "load_pretrain_weights: part-fine-map weights are new to this checkpoint and keep their start "
+                "state (%d tensors).",
+                len(fine_missing),
+            )
+        branch_keys = [
+            k
+            for k in nn_model.state_dict()
+            if nn_model.is_part_branch_parameter(k) and not is_unit(k) and not is_fine(k)
+        ]
         anchor_keys = [k for k in branch_keys if is_anchor(k)]
         copy_keys = [k for k in branch_keys if not is_anchor(k)]
         branch_missing = [
-            k for k in incompatible.missing_keys if nn_model.is_part_branch_parameter(k) and not is_unit(k)
+            k
+            for k in incompatible.missing_keys
+            if nn_model.is_part_branch_parameter(k) and not is_unit(k) and not is_fine(k)
         ]
         anchor_missing = [k for k in branch_missing if is_anchor(k)]
         copy_missing = [k for k in branch_missing if not is_anchor(k)]
@@ -672,7 +688,7 @@ def load_pretrain_weights(
                 "the part-box positional query (%d tensors) start at zero.",
                 len(anchor_missing),
             )
-        if branch_missing or unit_missing:
+        if branch_missing or unit_missing or fine_missing:
             incompatible = SimpleNamespace(
                 missing_keys=[k for k in incompatible.missing_keys if not nn_model.is_part_branch_parameter(k)],
                 unexpected_keys=list(incompatible.unexpected_keys),
