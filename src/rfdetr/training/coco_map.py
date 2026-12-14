@@ -41,6 +41,8 @@ import functools
 import inspect
 import io
 import os
+import socket
+import sys
 import warnings
 from collections.abc import Callable, Iterator
 from typing import Any, Literal, cast
@@ -60,6 +62,26 @@ from rfdetr.utilities.logger import get_logger
 logger = get_logger()
 
 _INT32_MIN, _INT32_MAX = torch.iinfo(torch.int32).min, torch.iinfo(torch.int32).max
+#: compute() attempts after a merge: a failed class-ID check restores every rank's own results, merges them again and
+#: computes again before the error is raised.
+_CLASS_CHECK_ATTEMPTS = 3
+
+
+class ClassIdCheckError(RuntimeError):
+    """The class IDs of a COCO evaluation are outside int32 or changed during the evaluation (on any rank)."""
+
+
+def _report(message: str) -> None:
+    """Write ``message`` to the process's original stderr.
+
+    The validation callback computes the metric with ``sys.stderr`` redirected and the logger raised to WARNING, which
+    swallowed the class-ID diagnostics of a failed multi-node validation. ``sys.__stderr__`` is not redirected.
+
+    Args:
+        message: Line to write.
+    """
+    stream = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+    print(message, file=stream, flush=True)
 
 _METRIC_INPUT_FIELDS = frozenset({"boxes", "scores", "labels", "masks", "iscrowd", "area"})
 _MAP_STATE_ATTRS = (
@@ -494,6 +516,8 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
         self._validate_private_contract()
         # Set by merge_distributed_state(): compute() then runs on every rank and may agree on its class-ID checks.
         self._merged_across_ranks = False
+        # This rank's own results as they were before the merge, kept so a failed class-ID check can merge again.
+        self._local_state: dict[str, list[Any]] | None = None
 
     @property
     def has_updates(self) -> bool:
@@ -531,6 +555,7 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
         """
         if not is_dist_avail_and_initialized() or get_world_size() == 1:
             return
+        self._local_state = {attr: list(getattr(self, attr)) for attr in _MAP_STATE_ATTRS}
         for attr in _MAP_STATE_ATTRS:
             local = getattr(self, attr)
             local_cpu = [value.detach().cpu() if torch.is_tensor(value) else value for value in local]
@@ -539,15 +564,56 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
         self._update_count = max(getattr(self, "_update_count", 0), 1)
         self._merged_across_ranks = True
 
+    def reset(self) -> None:
+        """Clear the metric states and the pre-merge copy of this rank's results."""
+        super().reset()
+        self._local_state = None
+        self._merged_across_ranks = False
+
     def compute(self) -> dict[str, Tensor]:
         """Return aggregate and compact per-class COCO metrics from one evaluator per IoU type.
+
+        After :meth:`merge_distributed_state`, a failed class-ID check (raised on every rank at once) is retried up to
+        ``_CLASS_CHECK_ATTEMPTS`` times: every rank puts back its own pre-merge results, merges again and computes
+        again. One rank reading a wrong value from results that are identical on all ranks is then repaired instead
+        of ending the run.
 
         Returns:
             TorchMetrics-compatible aggregate metrics, per-class AP/AR vectors, and observed class IDs.
 
         Raises:
             RuntimeError: If the installed backend no longer exposes the evaluator arrays required for one-pass
-                reduction, or if the class IDs are invalid or change during evaluation (see :meth:`_check_classes`).
+                reduction.
+            ClassIdCheckError: If the class IDs are invalid or change during evaluation (see :meth:`_check_classes`)
+                on the last attempt.
+        """
+        attempt = 1
+        while True:
+            try:
+                return self._compute_once()
+            except ClassIdCheckError as error:
+                local_state = self._local_state
+                if local_state is None or attempt >= _CLASS_CHECK_ATTEMPTS:
+                    raise
+                _report(
+                    f"[rank {get_rank()}] COCO class-ID check failed (attempt {attempt}/{_CLASS_CHECK_ATTEMPTS}): "
+                    f"merging the ranks' results again. {error}"
+                )
+                for attr, values in local_state.items():
+                    setattr(self, attr, list(values))
+                self.merge_distributed_state()
+                attempt += 1
+
+    def _compute_once(self) -> dict[str, Tensor]:
+        """One evaluation of the current states (see :meth:`compute`).
+
+        Returns:
+            TorchMetrics-compatible aggregate metrics, per-class AP/AR vectors, and observed class IDs.
+
+        Raises:
+            RuntimeError: If the installed backend no longer exposes the evaluator arrays required for one-pass
+                reduction.
+            ClassIdCheckError: If the class IDs are invalid or change during evaluation.
         """
         classes = self._observed_classes()
         snapshot = list(classes)
@@ -618,13 +684,16 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
             stage: Where the check runs, for the log message.
 
         Raises:
-            RuntimeError: If the check fails on this or any other rank.
+            ClassIdCheckError: If the check fails on this or any other rank. On the failing rank the message carries
+                the class IDs, the label-state summary and a second evaluation of the class IDs.
         """
         # Range only: float labels are valid here (whole values are accepted, fractional ones are rejected by the
         # backend's own "must be integral" check); NaN fails the comparison and counts as invalid.
         invalid = [c for c in classes if not _INT32_MIN <= c <= _INT32_MAX]
         failed = bool(invalid) or classes != snapshot
+        detail = "see the failing rank's message"
         if failed:
+            summary = "; ".join(self._label_state_summary(name) for name in ("detection_labels", "groundtruth_labels"))
             logger.error(
                 "COCO class IDs invalid %s on rank %d: classes=%r snapshot=%r invalid=%r; %s",
                 stage,
@@ -632,8 +701,15 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
                 classes[:32],
                 snapshot[:32],
                 invalid[:8],
-                "; ".join(self._label_state_summary(name) for name in ("detection_labels", "groundtruth_labels")),
+                summary,
             )
+            # The same labels evaluated a second time: valid here means the first evaluation alone was wrong.
+            again = self._observed_classes()
+            detail = (
+                f"host={socket.gethostname()} pid={os.getpid()} rank={get_rank()} classes={classes[:32]!r} "
+                f"snapshot={snapshot[:32]!r} invalid={invalid[:8]!r} second_evaluation={again[:32]!r}; {summary}"
+            )
+            _report(f"COCO class IDs invalid {stage}: {detail}")
         any_failed = failed
         if self._merged_across_ranks and is_dist_avail_and_initialized() and get_world_size() > 1:
             device = torch.device("cuda") if dist.get_backend() == "nccl" else torch.device("cpu")
@@ -642,7 +718,9 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
             any_failed = bool(flag.item())
         if any_failed:
             self._merged_across_ranks = False
-            raise RuntimeError(f"COCO class IDs invalid {stage} on at least one rank (this rank: {failed}); see log")
+            raise ClassIdCheckError(
+                f"COCO class IDs invalid {stage} on at least one rank (this rank: {failed}); {detail}"
+            )
 
     def _label_state_summary(self, name: str) -> str:
         """Describe one label list state: tensor count, dtypes, value range and the first out-of-int32 tensors.

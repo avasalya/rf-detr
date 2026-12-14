@@ -24,6 +24,7 @@ from torchmetrics.detection.helpers import CocoBackend
 from rfdetr.config import CocoEvalBackend
 from rfdetr.training.coco_map import (
     _BACKENDS,
+    ClassIdCheckError,
     OnePassCocoMeanAveragePrecision,
     _hotcoco,
     _ufcoco,
@@ -1989,3 +1990,62 @@ class TestClassIdCheck:
             pytest.raises(RuntimeError, match=r"this rank: False"),
         ):
             metric.compute()
+
+    def test_failing_rank_names_its_values_in_the_error(self) -> None:
+        """The failing rank's error carries the class IDs and a second evaluation, so the log always shows them."""
+        metric = _one_box_metric(1)
+        metric.detection_labels[0] = torch.tensor([2**40])
+
+        expected = r"classes=\[1, 1099511627776\].*second_evaluation=\[1, 1099511627776\]"
+        with pytest.raises(ClassIdCheckError, match=expected):
+            metric.compute()
+
+    def test_merged_metric_merges_again_and_computes(self) -> None:
+        """After a merge, a class-ID failure restores the rank's own results, merges again and computes."""
+        metric = _one_box_metric(1)
+        good = list(metric.detection_labels)
+
+        def merge() -> None:
+            metric._merged_across_ranks = True
+
+        with (
+            patch("rfdetr.training.coco_map.is_dist_avail_and_initialized", return_value=True),
+            patch("rfdetr.training.coco_map.get_world_size", return_value=2),
+            patch("rfdetr.training.coco_map.all_gather", side_effect=lambda local: [local]),
+        ):
+            metric.merge_distributed_state()
+        assert metric._local_state is not None
+        metric.detection_labels[0] = torch.tensor([2**40])  # this rank's merged copy went bad
+
+        with (
+            patch.object(metric, "merge_distributed_state", side_effect=merge) as merge_again,
+            patch("rfdetr.training.coco_map.is_dist_avail_and_initialized", return_value=False),
+        ):
+            result = metric.compute()
+
+        assert merge_again.call_count == 1
+        assert metric.detection_labels == good
+        assert result["classes"].reshape(-1).tolist() == [1]
+
+    def test_merged_metric_raises_after_the_last_attempt(self) -> None:
+        """A failure that survives every merge is raised."""
+        metric = _one_box_metric(1)
+        metric.detection_labels[0] = torch.tensor([2**40])
+        metric._local_state = {"detection_labels": [torch.tensor([2**40])]}
+
+        with (
+            patch.object(metric, "merge_distributed_state") as merge_again,
+            pytest.raises(ClassIdCheckError, match="invalid observed"),
+        ):
+            metric.compute()
+
+        assert merge_again.call_count == 2
+
+    def test_reset_drops_the_pre_merge_copy(self) -> None:
+        """reset() clears the pre-merge copy, so the next epoch cannot restore stale results."""
+        metric = _one_box_metric(1)
+        metric._local_state = {"detection_labels": []}
+
+        metric.reset()
+
+        assert metric._local_state is None
