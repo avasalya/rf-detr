@@ -82,7 +82,7 @@ repos:
       - id: insert-license
         files: \.py$
         # Files written for COMET3D keep their own copyright header; the hook must not add Roboflow's.
-        exclude: ^(notebooks|docs)/|^src/rfdetr/models/heads/detrpose_v2\.py$|^src/rfdetr/training/callbacks/(lr_plateau|resolution_schedule|epoch_split)\.py$|^tests/training/test_epoch_split\.py$|^tests/models/test_detrpose_v2_(parity|model)\.py$|^src/rfdetr/datasets/coco_manifest\.py$|^tests/datasets/test_coco_manifest\.py$|^src/rfdetr/training/plateau_swa\.py$|^tests/training/test_plateau_swa\.py$|^tests/models/test_part_branch\.py$|^src/rfdetr/models/part_units\.py$|^tests/models/test_part_units\.py$|^src/rfdetr/models/part_fine_map\.py$|^tests/models/test_part_fine_map\.py$|^tests/models/test_kp_fine_map\.py$|^src/rfdetr/models/backbone/dinov3_(convnext|vit)\.py$|^tests/models/backbone/test_dinov3_(convnext|vit)\.py$
+        exclude: ^(notebooks|docs)/|^src/rfdetr/models/heads/detrpose_v2\.py$|^src/rfdetr/training/callbacks/(lr_plateau|resolution_schedule|epoch_split|no_aug_tail)\.py$|^tests/training/test_(epoch_split|no_aug_tail)\.py$|^tests/models/test_detrpose_v2_(parity|model)\.py$|^src/rfdetr/datasets/coco_manifest\.py$|^tests/datasets/test_coco_manifest\.py$|^src/rfdetr/training/plateau_swa\.py$|^tests/training/test_plateau_swa\.py$|^tests/models/test_part_branch\.py$|^src/rfdetr/models/part_units\.py$|^tests/models/test_part_units\.py$|^src/rfdetr/models/part_fine_map\.py$|^tests/models/test_part_fine_map\.py$|^tests/models/test_kp_fine_map\.py$|^src/rfdetr/models/backbone/dinov3_(convnext|vit)\.py$|^tests/models/backbone/test_dinov3_(convnext|vit)\.py$
         args:
           - --license-filepath
           - .github/LICENSE_HEADER.txt

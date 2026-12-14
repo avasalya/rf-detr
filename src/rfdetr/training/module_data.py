@@ -16,7 +16,7 @@ from pytorch_lightning import LightningDataModule
 from torch.utils.data import DataLoader
 
 from rfdetr._namespace import _namespace_from_configs
-from rfdetr.config import AugmentationBackend, ModelConfig, TrainConfig
+from rfdetr.config import AugmentationBackend, ModelConfig, MultiScale, TrainConfig
 from rfdetr.datasets import build_dataset
 from rfdetr.datasets.aug_configs import AUG_CONFIG
 from rfdetr.datasets.webdataset.index import WebDatasetSplitUnavailableError
@@ -148,6 +148,9 @@ class RFDETRDataModule(LightningDataModule):
         super().__init__()
         self.model_config = model_config
         self.train_config = train_config
+        # Set by NoAugTailCallback for the last epochs: the training dataset is then built without scale jitter and
+        # multi-scale (see setup).
+        self.no_aug_active = False
 
         # Backbone divisibility requirement: inputs with windowed attention must
         # have H and W divisible by patch_size * num_windows. The collate_fn
@@ -233,6 +236,10 @@ class RFDETRDataModule(LightningDataModule):
         resolution = self.model_config.resolution
         ns = _namespace_from_configs(self.model_config, self.train_config)
         if stage == "fit":
+            if self.no_aug_active:
+                # Every training image resized straight to the model resolution; the horizontal flip stays.
+                ns.multi_scale = MultiScale.OFF
+                ns.scale_jitter = False
             requested_backend = self.train_config.augmentation_backend
             # Keypoint transforms are incompatible with the Kornia GPU pipeline outright, so an
             # explicit 'kornia'/'gpu' request is rejected here -- before the CUDA readiness check

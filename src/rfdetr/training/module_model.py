@@ -319,13 +319,23 @@ class FlatCosineLambda:
         >>> f = FlatCosineLambda(warmup_steps=10, total_steps=100, flat_ratio=0.5, min_factor=0.1)
         >>> f(5), f(40), round(f(100), 3)
         (0.5, 1.0, 0.1)
+
+    ``decay_end_ratio`` below 1 ends the cosine at that part of the run and holds ``min_factor`` after it, as DEIM's
+    ``flat_cosine_schedule`` does over its no-augmentation epochs:
+
+        >>> f = FlatCosineLambda(10, 100, flat_ratio=0.5, min_factor=0.1, decay_end_ratio=0.8)
+        >>> round(f(65), 3), round(f(80), 3), round(f(95), 3)
+        (0.55, 0.1, 0.1)
     """
 
-    def __init__(self, warmup_steps: int, total_steps: int, flat_ratio: float, min_factor: float) -> None:
+    def __init__(
+        self, warmup_steps: int, total_steps: int, flat_ratio: float, min_factor: float, decay_end_ratio: float = 1.0
+    ) -> None:
         self.warmup_steps = int(warmup_steps)
         self.total_steps = int(total_steps)
         self.flat_ratio = float(flat_ratio)
         self.min_factor = float(min_factor)
+        self.decay_end_ratio = float(decay_end_ratio)
         self.scale = 1.0
 
     def __call__(self, current_step: int) -> float:
@@ -336,7 +346,8 @@ class FlatCosineLambda:
             if current_step < flat_end:
                 base = 1.0
             else:
-                progress = min(1.0, float(current_step - flat_end) / float(max(1, self.total_steps - flat_end)))
+                decay_end = max(flat_end, int(self.total_steps * self.decay_end_ratio))
+                progress = min(1.0, float(current_step - flat_end) / float(max(1, decay_end - flat_end)))
                 base = self.min_factor + (1 - self.min_factor) * 0.5 * (1 + math.cos(math.pi * progress))
         return base * self.scale
 
@@ -454,6 +465,7 @@ def _build_managed_scheduler(
                 total_steps=total_steps,
                 flat_ratio=float(kwargs.get("flat_ratio", _MANAGED_SCHEDULER_DEFAULTS["flat_ratio"])),
                 min_factor=min_factor,
+                decay_end_ratio=float(kwargs.get("decay_end_ratio", _MANAGED_SCHEDULER_DEFAULTS["decay_end_ratio"])),
             ),
         )
 
@@ -515,6 +527,8 @@ class RFDETRModelModule(LightningModule):
         super().__init__()
         self.model_config = model_config
         self.train_config = train_config
+        # Set by NoAugTailCallback for the last epochs: no per-batch multi-scale resize (see on_train_batch_start).
+        self.no_aug_active = False
         # Manual optimization is enabled only for keypoint models so that the box-count
         # normalizer can be accumulated across grad-accum microbatches. Detection and
         # segmentation use Lightning's automatic optimization (PTL handles accumulation,
@@ -899,7 +913,7 @@ class RFDETRModelModule(LightningModule):
                     getattr(self.trainer, "num_training_batches", "?"), len(batch[1]))
         mc = self.model_config
 
-        if tc.multi_scale is MultiScale.PER_BATCH:
+        if tc.multi_scale is MultiScale.PER_BATCH and not self.no_aug_active:
             samples, _ = batch
             scales = compute_multi_scale_scales(mc.resolution, tc.expanded_scales, mc.patch_size, mc.num_windows)
             step = self.trainer.global_step

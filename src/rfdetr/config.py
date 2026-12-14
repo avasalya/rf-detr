@@ -537,13 +537,15 @@ def _desugar_optimizer_callable(
 
 _MANAGED_SCHEDULER_PRESETS = {"step", "cosine", "flat_cosine", "adaptive", "plateau_swa"}
 #: Default values used when managed step/cosine/flat_cosine scheduler kwargs are omitted.
-#: ``flat_cosine`` (DEIM/RTMO style): warmup, flat LR for ``flat_ratio`` of the run, cosine to ``min_factor``; with
+#: ``flat_cosine`` (DEIM/RTMO style): warmup, flat LR for ``flat_ratio`` of the run, cosine to ``min_factor``, reached
+#: at ``decay_end_ratio`` of the run (1.0 = the end; below 1 the LR stays at ``min_factor`` after it); with
 #: ``plateau_patience > 0`` the whole curve is also scaled by ``plateau_factor`` each time the best-model metric has
 #: not improved by ``plateau_min_delta`` for that many validations (floor ``plateau_min_scale``).
 _MANAGED_SCHEDULER_DEFAULTS: dict[str, int | float] = {
     "lr_drop": 100,
     "min_factor": 0.0,
     "flat_ratio": 0.6,
+    "decay_end_ratio": 1.0,
     "plateau_patience": 0,
     "plateau_factor": 0.3,
     "plateau_min_scale": 0.01,
@@ -1517,6 +1519,10 @@ class TrainConfig(BaseConfig):
     # Short epochs: each epoch trains on one of ``epoch_splits`` disjoint parts of the training set, reshuffled every
     # ``epoch_splits`` epochs (1 = the whole set every epoch). Every epoch-unit setting then counts short epochs.
     epoch_splits: int = Field(default=1, ge=1)
+    # No-augmentation epochs: the last ``no_aug_epochs`` epochs train without scale jitter and multi-scale, every image
+    # resized straight to ``ModelConfig.resolution`` (the horizontal flip stays), after ``no_aug_epoch`` of the
+    # released configs of "Real-Time Object Detection Meets DINOv3" (https://arxiv.org/abs/2509.20787). 0 = off.
+    no_aug_epochs: int = Field(default=0, ge=0)
     early_stopping: bool = False
     early_stopping_patience: int = 10
     early_stopping_min_delta: float = 0.001

@@ -53,6 +53,7 @@ from rfdetr.training.callbacks import (
 from rfdetr.training.callbacks.coco_eval import COCOEvalCallback
 from rfdetr.training.callbacks.epoch_split import EpochSplitCallback
 from rfdetr.training.callbacks.lr_plateau import PlateauLRScaleCallback
+from rfdetr.training.callbacks.no_aug_tail import NoAugTailCallback, no_aug_start_epoch
 from rfdetr.training.callbacks.resolution_schedule import ResolutionScheduleCallback
 from rfdetr.utilities.logger import get_logger
 
@@ -473,6 +474,10 @@ def _append_training_callbacks(
     # Progressive resizing (e.g. {10: 672}).
     if tc.resolution_schedule:
         callbacks.append(ResolutionScheduleCallback(tc.resolution_schedule, model_config.resolution))
+
+    # Last epochs without scale jitter and multi-scale, at the fixed model resolution.
+    if tc.no_aug_epochs > 0:
+        callbacks.append(NoAugTailCallback(no_aug_start_epoch(tc.epochs, tc.no_aug_epochs)))
 
     # Short epochs: a new part of the training set every epoch.
     if tc.epoch_splits > 1:
