@@ -32,7 +32,7 @@ from rfdetr.models.heads.segmentation import (
     point_sample,
 )
 from rfdetr.models.matcher import HungarianMatcher
-from rfdetr.models.part_units import strip_part_only
+from rfdetr.models.part_units import part_only_images, strip_part_only
 from rfdetr.models.math import accuracy
 from rfdetr.utilities import box_ops
 from rfdetr.utilities.distributed import get_world_size, is_dist_avail_and_initialized
@@ -485,6 +485,47 @@ sigmoid_ce_loss_jit = sigmoid_ce_loss if sys.version_info >= (3, 14) else torch.
 _WHOLEBODY_PART_NAMES = (("body", 0, 17), ("foot", 17, 23), ("face", 23, 91), ("lefthand", 91, 112),
                          ("righthand", 112, 133))
 _WHOLEBODY_PARTS = tuple((start, end) for _, start, end in _WHOLEBODY_PART_NAMES)
+
+
+def _without_class_gradient(outputs: dict[str, Any], images: Tensor) -> dict[str, Any]:
+    """Outputs whose class scores carry no gradient for the marked images (the input is not modified).
+
+    Applies to the final layer, every auxiliary layer and the encoder outputs. The scores keep their values, so the
+    class loss of a marked image is still part of the reported loss, as a constant.
+
+    Args:
+        outputs: Model output dictionary with ``pred_logits`` ``[B, N, C]``.
+        images: Boolean ``[B]``: ``True`` for an image whose class scores are not trained.
+
+    Returns:
+        ``outputs`` itself when no image is marked, else a copy with the marked images' scores detached.
+
+    Examples:
+        >>> logits = torch.zeros(2, 3, 1, requires_grad=True)
+        >>> outputs = {"pred_logits": logits, "aux_outputs": [{"pred_logits": logits}]}
+        >>> masked = _without_class_gradient(outputs, torch.tensor([True, False]))
+        >>> (masked["pred_logits"].sum() + masked["aux_outputs"][0]["pred_logits"].sum()).backward()
+        >>> logits.grad[:, 0, 0].tolist()
+        [0.0, 2.0]
+        >>> _without_class_gradient(outputs, torch.tensor([False, False])) is outputs
+        True
+    """
+    if not bool(images.any()):
+        return outputs
+
+    def layer_without_gradient(layer: dict[str, Any]) -> dict[str, Any]:
+        logits = layer.get("pred_logits")
+        if logits is None:
+            return layer
+        marked = images.to(logits.device).view(-1, *([1] * (logits.dim() - 1)))
+        return {**layer, "pred_logits": torch.where(marked, logits.detach(), logits)}
+
+    masked = dict(layer_without_gradient(outputs))  # a copy: the entries below are replaced in it
+    if "aux_outputs" in masked:
+        masked["aux_outputs"] = [layer_without_gradient(layer) for layer in masked["aux_outputs"]]
+    if "enc_outputs" in masked:
+        masked["enc_outputs"] = layer_without_gradient(masked["enc_outputs"])
+    return masked
 
 
 class _PartFAMO(nn.Module):
@@ -1114,21 +1155,28 @@ class SetCriterion(nn.Module):
         target_boxes = torch.cat([target["boxes"][j] for target, (_, j) in zip(targets, indices)], dim=0)
         target_areas = target_boxes[:, 2] * target_boxes[:, 3]
 
-        loss_l1, loss_findable, loss_visible, loss_nll = compute_l1_keypoint_loss(
-            all_pred_keypoints=src_keypoints,
-            target_keypoints=target_keypoints.to(src_keypoints.device),
-            target_classes=target_classes.to(src_keypoints.device),
-            target_areas=target_areas.to(src_keypoints.device),
-            num_keypoints_per_class=self.num_keypoints_per_class,
-            keypoint_weights=self._keypoint_weights(),
-        )
-
-        return {
-            "loss_keypoints_l1": loss_l1.sum() / num_boxes,
-            "loss_keypoints_findable": loss_findable.sum() / num_boxes,
-            "loss_keypoints_visible": loss_visible.sum() / num_boxes,
-            "loss_keypoints_nll": loss_nll.sum() / num_boxes,
-        }
+        names = ("l1", "findable", "visible", "nll")
+        # ``pred_keypoints_base`` (part branch, whole model trained): the original model's keypoints, with gradient
+        # in the channels the branch replaced in ``pred_keypoints``. Same loss, same targets, added under the same
+        # keys: the part boxes are computed from these keypoints, so they stay trained.
+        predictions = [src_keypoints]
+        if "pred_keypoints_base" in outputs:
+            predictions.append(outputs["pred_keypoints_base"][idx])
+        losses: dict[str, Tensor] = {}
+        for prediction in predictions:
+            values = compute_l1_keypoint_loss(
+                all_pred_keypoints=prediction,
+                target_keypoints=target_keypoints.to(prediction.device),
+                target_classes=target_classes.to(prediction.device),
+                target_areas=target_areas.to(prediction.device),
+                num_keypoints_per_class=self.num_keypoints_per_class,
+                keypoint_weights=self._keypoint_weights(),
+            )
+            for name, value in zip(names, values):
+                key = f"loss_keypoints_{name}"
+                term = value.sum() / num_boxes
+                losses[key] = losses[key] + term if key in losses else term
+        return losses
 
     def _keypoint_weights(self) -> Tensor | None:
         """Per-keypoint loss weights of this step: FAMO's dynamic part shares, else ``keypoint_loss_weights``."""
@@ -1645,6 +1693,9 @@ class SetCriterion(nn.Module):
         if not part_unit_groups:
             return self._matched_losses(outputs, targets, num_boxes)
         # Part units: part-only instances take no part in matching; the units' own keypoint loss is added.
+        # An image with part-only instances (a canvas of face / hand crops) shows people without a person label:
+        # its class scores get no gradient, so those people are not trained as background.
+        outputs = _without_class_gradient(outputs, part_only_images(targets, part_unit_groups))
         targets = strip_part_only(targets, part_unit_groups)
         normalizer = (
             self.num_boxes_for_targets(outputs, targets)

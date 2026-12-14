@@ -22,6 +22,7 @@ from rfdetr.datasets.aug_configs import AUG_CONFIG
 from rfdetr.datasets.webdataset.index import WebDatasetSplitUnavailableError
 from rfdetr.datasets.webdataset.load import WebDatasetDetection, build_webdataset_loader
 from rfdetr.datasets.yolo import YoloSplitUnavailableError
+from rfdetr.training.callbacks.epoch_split import epoch_split_indices
 from rfdetr.utilities.box_ops import box_xyxy_to_cxcywh
 from rfdetr.utilities.logger import get_logger
 from rfdetr.utilities.tensors import PackedTargets, make_collate_fn
@@ -471,6 +472,22 @@ class RFDETRDataModule(LightningDataModule):
         batch_size = self._resolve_batch_size()
         if isinstance(dataset, WebDatasetDetection):
             return self._webdataset_loader(dataset, batch_size=batch_size, fixed_epoch=True)
+        epoch_splits = self.train_config.epoch_splits
+        if epoch_splits > 1:
+            # Short epochs: this epoch's part of the training set (EpochSplitCallback rebuilds the loader every epoch).
+            epoch: int = self.trainer.current_epoch if self.trainer else 0
+            seed = self.train_config.seed if self.train_config.seed is not None else 42
+            total = len(dataset)  # type: ignore[arg-type]
+            dataset = torch.utils.data.Subset(dataset, epoch_split_indices(total, epoch_splits, epoch, seed))
+            logger.info(
+                "Short epoch %d: part %d of %d of pass %d, %d of %d training samples",
+                epoch,
+                epoch % epoch_splits + 1,
+                epoch_splits,
+                epoch // epoch_splits,
+                len(dataset),
+                total,
+            )
         effective_batch_size = batch_size * self._effective_grad_accum_steps()
         num_workers = self._num_workers
 

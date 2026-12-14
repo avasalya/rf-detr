@@ -72,6 +72,31 @@ def part_only_instances(keypoints: Tensor, groups: Sequence[Sequence[int]]) -> T
     return (annotated & inside).any(-1) & ~(annotated & ~inside).any(-1)
 
 
+def part_only_images(targets: list[dict[str, Tensor]], groups: Sequence[Sequence[int]]) -> Tensor:
+    """Which images hold at least one part-only instance (a face or hand without a person label).
+
+    Args:
+        targets: Per-image target dictionaries.
+        groups: Parts as ``[start, end)`` keypoint ranges.
+
+    Returns:
+        Boolean ``[B]`` on the CPU.
+
+    Examples:
+        >>> part = {"keypoints": torch.tensor([[[0.0, 0.0, -1.0], [0.5, 0.5, 2.0]]])}
+        >>> person = {"keypoints": torch.tensor([[[0.1, 0.1, 0.0], [0.5, 0.5, 2.0]]])}
+        >>> part_only_images([part, person, {"labels": torch.zeros(0)}], [[1, 2]]).tolist()
+        [True, False, False]
+    """
+    flags = []
+    for target in targets:
+        keypoints = target.get("keypoints")
+        flags.append(
+            keypoints is not None and keypoints.shape[0] > 0 and bool(part_only_instances(keypoints, groups).any())
+        )
+    return torch.tensor(flags, dtype=torch.bool)
+
+
 def strip_part_only(targets: list[dict[str, Tensor]], groups: Sequence[Sequence[int]]) -> list[dict[str, Tensor]]:
     """Targets without their part-only instances (the input is not modified).
 

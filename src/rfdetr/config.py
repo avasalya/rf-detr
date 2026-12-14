@@ -27,7 +27,20 @@ from pydantic_core import PydanticUndefined
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler, ReduceLROnPlateau
 
-EncoderName: TypeAlias = Literal["dinov2_windowed_small", "dinov2_windowed_base", "dinov2_registers_windowed_small"]
+EncoderName: TypeAlias = Literal[
+    "dinov2_windowed_small",
+    "dinov2_windowed_base",
+    "dinov2_registers_windowed_small",
+    # DINOv3 ConvNeXt (COMET3D): out_feature_indexes are stage indices; patch_size * num_windows must be a multiple of 32.
+    "dinov3_convnext_tiny",
+    "dinov3_convnext_small",
+    "dinov3_convnext_base",
+    "dinov3_convnext_large",
+    # DINOv3 ViT (COMET3D): patch_size must be 16; num_windows 1 keeps the released global attention.
+    "dinov3_vit_small",
+    "dinov3_vit_small_plus",
+    "dinov3_vit_base",
+]
 #: Dataset layout selectable via ``TrainConfig.dataset_file``. The builder registry that resolves each name lives
 #: in ``rfdetr.datasets``; this alias is the single typed source of the accepted names.
 DatasetFile: TypeAlias = Literal["coco", "o365", "roboflow", "yolo", "webdataset"]
@@ -800,6 +813,16 @@ class ModelConfig(BaseConfig):
     # on the input image and the frozen map resized, after the Spatial Tuning Adapter of "Real-Time Object Detection
     # Meets DINOv3" (https://arxiv.org/abs/2509.20787). 0 = off.
     keypoint_part_fine_stride: Literal[0, 4, 8] = 0
+    # Keypoint fine map (GroupPose keypoint decoder, one feature level): every keypoint token reads a feature map at
+    # this stride (8 or 4) in place of the projector's map. Same module as the part fine map
+    # (rfdetr.models.part_fine_map), here trained with the whole model: a few convolutions on the input image, fused
+    # with the map the keypoint tokens read before (resized). With a part branch (needs
+    # keypoint_part_branch_freeze=False) the branch reads the same map, for people and for part units. 0 = off.
+    keypoint_fine_stride: Literal[0, 4, 8] = 0
+    # Part branch: True = only the branch trains, every other weight is frozen. False (needs keypoint_part_anchors) =
+    # the whole model trains with the branch (new backbone, keypoint fine map); the original keypoints of the
+    # branch's parts, which give the part boxes, then keep their own loss.
+    keypoint_part_branch_freeze: bool = True
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -807,6 +830,9 @@ class ModelConfig(BaseConfig):
     mask_downsample_ratio: int = 4
     backbone_lora: bool = False
     freeze_encoder: bool = False
+    # DINOv3 encoders only: load the encoder's own hub weights even when pretrain_weights is set. Needed to warm-start
+    # from a checkpoint with another backbone (its encoder and projector weights are dropped at load time).
+    load_encoder_weights: bool = False
     license: str = "Apache-2.0"
     model_name: str | None = Field(
         default=None,
@@ -817,6 +843,44 @@ class ModelConfig(BaseConfig):
             "without inspecting ``pretrain_weights``."
         ),
     )
+
+    @model_validator(mode="after")
+    def _check_convnext_divisor(self) -> "ModelConfig":
+        """Require input padding to a multiple of 32 for DINOv3 ConvNeXt encoders (stride of their last stage).
+
+        RF-DETR pads every batch and picks multi-scale sizes as multiples of ``patch_size * num_windows``.
+        """
+        block = self.patch_size * self.num_windows
+        if self.encoder.startswith("dinov3_convnext_") and block % 32:
+            raise ValueError(
+                f"DINOv3 ConvNeXt needs patch_size * num_windows to be a multiple of 32, got {block} "
+                f"(patch_size={self.patch_size}, num_windows={self.num_windows}). Use patch_size=32, num_windows=1."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_part_branch_training(self) -> "ModelConfig":
+        """Reject part-branch option sets the model cannot train."""
+        if self.keypoint_fine_stride and self.keypoint_part_fine_stride:
+            raise ValueError(
+                "keypoint_fine_stride and keypoint_part_fine_stride cannot both be set: with keypoint_fine_stride the "
+                "part branch reads the keypoint fine map."
+            )
+        if not self.keypoint_part_branch_freeze and not self.keypoint_part_anchors:
+            raise ValueError("keypoint_part_branch_freeze=False needs keypoint_part_anchors.")
+        if self.keypoint_fine_stride and self.keypoint_part_branch and self.keypoint_part_branch_freeze:
+            raise ValueError(
+                "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False (the keypoint "
+                "fine map is trained with the whole model)."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_dinov3_vit_patch(self) -> "ModelConfig":
+        """Require patch size 16 for DINOv3 ViT encoders (the patch size of the released models)."""
+        if self.encoder.startswith("dinov3_vit_") and self.patch_size != 16:
+            raise ValueError(f"DINOv3 ViT needs patch_size=16, got patch_size={self.patch_size}.")
+        return self
 
     @model_validator(mode="after")
     def _sync_pe_with_resolution(self) -> "ModelConfig":
@@ -1404,6 +1468,8 @@ class TrainConfig(BaseConfig):
     eval_ema_only: bool = False
     num_workers: int = 2
     weight_decay: float = 1e-4
+    # False: no weight decay on biases and normalisation layers outside the encoder (the encoder never has any).
+    weight_decay_norm_bias: bool = True
     amp_dtype: AmpDtype = Field(
         default=_AMP_DTYPE_DEFAULT,
         description=(
@@ -1448,6 +1514,9 @@ class TrainConfig(BaseConfig):
     keypoint_pareto_parts: dict[str, float] = Field(default_factory=dict)
     # Epoch -> square training/validation resolution from that epoch on (e.g. {10: 672}); empty = fixed resolution.
     resolution_schedule: dict[int, int] = Field(default_factory=dict)
+    # Short epochs: each epoch trains on one of ``epoch_splits`` disjoint parts of the training set, reshuffled every
+    # ``epoch_splits`` epochs (1 = the whole set every epoch). Every epoch-unit setting then counts short epochs.
+    epoch_splits: int = Field(default=1, ge=1)
     early_stopping: bool = False
     early_stopping_patience: int = 10
     early_stopping_min_delta: float = 0.001

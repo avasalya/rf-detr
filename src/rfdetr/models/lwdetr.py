@@ -145,6 +145,8 @@ class LWDETR(nn.Module):
         keypoint_part_anchor_noise: float = 0.4,
         keypoint_part_anchor_box_output: bool = False,
         keypoint_part_fine_stride: int = 0,
+        keypoint_fine_stride: int = 0,
+        keypoint_part_branch_freeze: bool = True,
     ) -> None:
         """Initializes the model.
 
@@ -272,6 +274,27 @@ class LWDETR(nn.Module):
         self.keypoint_part_fine_stride = int(keypoint_part_fine_stride)
         if self.keypoint_part_fine_stride and getattr(self.transformer, "part_fine_map", None) is None:
             raise ValueError("keypoint_part_fine_stride needs keypoint_part_anchors and a transformer with a fine map")
+        # Keypoint fine map (keypoint_fine_stride = 8 or 4, 0 = off): every keypoint token reads a finer map built
+        # from the input image and the projector's map; the transformer owns it (``kp_fine_map``) and needs the
+        # images. Trained with the whole model; a part branch reads the same map.
+        self.keypoint_fine_stride = int(keypoint_fine_stride)
+        if self.keypoint_fine_stride and getattr(self.transformer, "kp_fine_map", None) is None:
+            raise ValueError("keypoint_fine_stride needs a transformer with a keypoint fine map")
+        # keypoint_part_branch_freeze (default): only the part branch trains. False: the whole model trains with the
+        # branch (new backbone, keypoint fine map). The original keypoints of the branch's parts are then no output
+        # any more, yet the part boxes are computed from them, so they keep their own loss
+        # (``pred_keypoints_base``, see ``_part_anchor_keypoints``).
+        self.keypoint_part_branch_freeze = bool(keypoint_part_branch_freeze)
+        if not self.keypoint_part_branch_freeze:
+            if not self.keypoint_part_branch:
+                raise ValueError("keypoint_part_branch_freeze=False needs keypoint_part_branch")
+            if not self.keypoint_part_anchors:
+                raise ValueError("keypoint_part_branch_freeze=False needs keypoint_part_anchors")
+        elif self.keypoint_fine_stride and self.keypoint_part_branch:
+            raise ValueError(
+                "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False: the keypoint "
+                "fine map is trained with the whole model"
+            )
         if self.keypoint_decoder == "detrpose" and self.keypoint_embed is not None:
             # Share the keypoint head with the decoder for per-layer reference refinement. ``object.__setattr__``
             # keeps it out of the decoder's ``_modules`` so no duplicate state-dict keys are created.
@@ -307,7 +330,8 @@ class LWDETR(nn.Module):
         self._export = False
         if self.keypoint_part_branch:
             self.sync_part_branch()
-            self.freeze_all_but_part_branch()
+            if self.keypoint_part_branch_freeze:
+                self.freeze_all_but_part_branch()
 
     @staticmethod
     def is_part_branch_parameter(name: str) -> bool:
@@ -440,7 +464,7 @@ class LWDETR(nn.Module):
 
     def _part_anchor_keypoints(
         self, keypoint_hs: Tensor, ref_unsigmoid: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor | None]:
+    ) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None]:
         """Part anchors: per-layer keypoints with the branch's corrections routed in, and the original ones.
 
         ``keypoint_hs`` is ``[L, B, N, 2K, C]`` (original tokens, then the branch's). The anchor is the original
@@ -450,10 +474,13 @@ class LWDETR(nn.Module):
         every other keypoint stay the original head's own per-layer output.
 
         Returns:
-            ``(keypoints, score_keypoints, match_keypoints)``: ``[L, B, N, ...]`` per-layer keypoints in the
-            class-padded layout; the original model's last-layer keypoints in the same layout (see
-            ``pred_keypoints_score``); and, with ``keypoint_part_anchor_box_output``, the original model's per-layer
-            keypoints ``[L, B, N, ...]`` (detached) the matcher uses (``pred_keypoints_match``), else ``None``.
+            ``(keypoints, score_keypoints, match_keypoints, base_keypoints)``: ``[L, B, N, ...]`` per-layer keypoints
+            in the class-padded layout; the original model's last-layer keypoints in the same layout (see
+            ``pred_keypoints_score``); with ``keypoint_part_anchor_box_output``, the original model's per-layer
+            keypoints ``[L, B, N, ...]`` (detached) the matcher uses (``pred_keypoints_match``), else ``None``; and,
+            when the whole model trains (``keypoint_part_branch_freeze=False``), the original model's per-layer
+            keypoints ``[L, B, N, ...]`` with gradient in the branch's channels only (``pred_keypoints_base``: the
+            loss of the original keypoints the branch replaced in ``keypoints``), else ``None``.
         """
         assert self.keypoint_embed is not None and self.part_keypoint_embed is not None
         num_keypoints = keypoint_hs.shape[-2] // 2
@@ -480,7 +507,15 @@ class LWDETR(nn.Module):
                 [self._format_keypoint_output(layer, layer.shape[0], layer.shape[1]) for layer in original.detach()],
                 dim=0,
             )
-        return keypoints, score_keypoints, match_keypoints
+        base_keypoints = None
+        if not self.keypoint_part_branch_freeze:
+            # Every other channel already has its loss through ``keypoints`` (it is the same tensor there): detached
+            # here, so no channel is trained twice.
+            base = torch.where(self._part_route_mask, original, original.detach())
+            base_keypoints = torch.stack(
+                [self._format_keypoint_output(layer, layer.shape[0], layer.shape[1]) for layer in base], dim=0
+            )
+        return keypoints, score_keypoints, match_keypoints, base_keypoints
 
     def _decode_keypoint_delta(self, delta: Tensor, ref_unsigmoid: Tensor, kp_ref_offsets: Tensor | None) -> Tensor:
         """Keypoint head output ``[L, B, N, K, 8]`` -> per-layer keypoints in the class-padded layout.
@@ -794,7 +829,7 @@ class LWDETR(nn.Module):
         transformer_kwargs: dict[str, Any] = {}
         if part_units is not None:
             transformer_kwargs["part_unit_boxes"] = part_units.boxes
-        if self.keypoint_part_fine_stride:
+        if self.keypoint_part_fine_stride or self.keypoint_fine_stride:
             transformer_kwargs["part_image"] = samples.tensors
             transformer_kwargs["part_image_mask"] = samples.mask
 
@@ -843,6 +878,7 @@ class LWDETR(nn.Module):
             outputs_keypoints = None
             score_keypoints = None  # part branch: the original model's keypoints, for the person score
             match_keypoints = None  # part anchors with box output: the original model's keypoints, for the matcher
+            base_keypoints = None  # part anchors, whole model trained: the original model's keypoints, for their loss
             pose_logits = pose_valid = None
             if pose_out is not None:
                 outputs_class, outputs_keypoints, pose_logits, pose_valid = self._detrpose_v2_layer_outputs(
@@ -855,8 +891,8 @@ class LWDETR(nn.Module):
 
                 original_delta = None
                 if self.keypoint_part_anchors and self.part_branch_route:
-                    outputs_keypoints, score_keypoints, match_keypoints = self._part_anchor_keypoints(
-                        keypoint_hs, ref_unsigmoid
+                    outputs_keypoints, score_keypoints, match_keypoints, base_keypoints = (
+                        self._part_anchor_keypoints(keypoint_hs, ref_unsigmoid)
                     )
                 else:
                     outputs_keypoints_delta, original_delta = self._keypoint_head_delta(keypoint_hs)
@@ -896,6 +932,10 @@ class LWDETR(nn.Module):
                 out["pred_keypoints_match"] = match_keypoints[-1]
                 for aux, layer_keypoints in zip(out.get("aux_outputs", []), match_keypoints[:-1]):
                     aux["pred_keypoints_match"] = layer_keypoints
+            if base_keypoints is not None and self.training:
+                out["pred_keypoints_base"] = base_keypoints[-1]
+                for aux, layer_keypoints in zip(out.get("aux_outputs", []), base_keypoints[:-1]):
+                    aux["pred_keypoints_base"] = layer_keypoints
             if pose_out is not None and pose_logits is not None and pose_valid is not None:
                 out["pose_logits"] = pose_logits[-1]
                 out["pose_valid"] = pose_valid
@@ -1154,7 +1194,7 @@ class LWDETR(nn.Module):
             refpoint_embed_weight,
             query_feat_weight,
             cross_attn_srcs=cross_attn_srcs,
-            part_image=tensors if self.keypoint_part_fine_stride else None,
+            part_image=tensors if self.keypoint_part_fine_stride or self.keypoint_fine_stride else None,
         )
         if self.pose_stream_enabled:
             return self._forward_export_detrpose_v2(transformer_outputs)
@@ -1302,6 +1342,7 @@ class LWDETR(nn.Module):
         - encoder.blocks (standard ViT)
         - encoder.trunk.blocks (aimv2)
         - encoder.encoder.encoder.layer (HuggingFace DinoV2)
+        - encoder.encoder.model.layer (HuggingFace DINOv3 ViT)
 
         Returns:
             List of transformer layers, or None if not found.
@@ -1313,6 +1354,8 @@ class LWDETR(nn.Module):
             return cast(nn.ModuleList, enc.trunk.blocks)
         if hasattr(enc, "encoder") and hasattr(enc.encoder, "encoder") and hasattr(enc.encoder.encoder, "layer"):
             return cast(nn.ModuleList, enc.encoder.encoder.layer)
+        if hasattr(enc, "encoder") and hasattr(enc.encoder, "model") and hasattr(enc.encoder.model, "layer"):
+            return cast(nn.ModuleList, enc.encoder.model.layer)  # DINOv3 ViT (transformers DINOv3ViTBackbone)
         return None
 
     def update_drop_path(self, drop_path_rate: float, vit_encoder_num_layers: int) -> None:
@@ -1381,6 +1424,7 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         positional_encoding_size=args.positional_encoding_size,
         dual_projector=args.dual_projector,
         cross_attn_projector_scale=getattr(args, "cross_attn_projector_scale", None),
+        load_encoder_weights=getattr(args, "load_encoder_weights", False),
     )
     if args.encoder_only:
         return backbone[0].encoder, None, None
@@ -1421,6 +1465,8 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         keypoint_part_anchor_noise=getattr(args, "keypoint_part_anchor_noise", 0.4),
         keypoint_part_anchor_box_output=getattr(args, "keypoint_part_anchor_box_output", False),
         keypoint_part_fine_stride=getattr(args, "keypoint_part_fine_stride", 0),
+        keypoint_fine_stride=getattr(args, "keypoint_fine_stride", 0),
+        keypoint_part_branch_freeze=getattr(args, "keypoint_part_branch_freeze", True),
     )
     return model
 

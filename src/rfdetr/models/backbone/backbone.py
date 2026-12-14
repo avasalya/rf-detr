@@ -29,6 +29,15 @@ from torch import Tensor
 
 from rfdetr.models.backbone.base import BackboneBase
 from rfdetr.models.backbone.dinov2 import DinoV2
+from rfdetr.models.backbone.dinov3_convnext import (
+    CONVNEXT_ENCODER_PREFIX,
+    DinoV3ConvNeXt,
+    StageProjector,
+    convnext_param_groups,
+    is_convnext_encoder,
+    level_to_stage,
+)
+from rfdetr.models.backbone.dinov3_vit import VIT_ENCODER_PREFIX, DinoV3ViT, is_dinov3_vit_encoder
 from rfdetr.models.backbone.projector import MultiScaleProjector
 from rfdetr.utilities.logger import get_logger
 from rfdetr.utilities.tensors import NestedTensor
@@ -63,52 +72,107 @@ class Backbone(BackboneBase):
         positional_encoding_size: int = 0,
         dual_projector: bool = False,
         cross_attn_projector_scale: list[str] | None = None,
+        load_encoder_weights: bool = False,
     ) -> None:
         super().__init__()
-        # an example name here would be "dinov2_base" or "dinov2_registers_windowed_base"
-        # if "registers" is in the name, then use_registers is set to True, otherwise it is set to False
-        # similarly, if "windowed" is in the name, then use_windowed_attn is set to True, otherwise it is set to False
-        # the last part of the name should be the size
-        # and the start should be dinov2
-        name_parts = name.split("_")
-        assert name_parts[0] == "dinov2"
-        # name_parts[-1]
-        use_registers = False
-        if "registers" in name_parts:
-            use_registers = True
-            name_parts.remove("registers")
-        use_windowed_attn = False
-        if "windowed" in name_parts:
-            use_windowed_attn = True
-            name_parts.remove("windowed")
-        assert len(name_parts) == 2, (
-            "name should be dinov2, then either registers, windowed, both, or none, then the size"
+        self.projector_scale = projector_scale
+        assert self.projector_scale is not None and len(self.projector_scale) > 0
+        assert sorted(self.projector_scale) == self.projector_scale, (
+            "only support projector scale P3/P4/P5 in ascending order."
         )
-        self.encoder = DinoV2(
-            size=name_parts[-1],
-            out_feature_indexes=out_feature_indexes,
-            shape=target_shape,
-            use_registers=use_registers,
-            use_windowed_attn=use_windowed_attn,
-            gradient_checkpointing=gradient_checkpointing,
-            load_dinov2_weights=load_dinov2_weights,
-            patch_size=patch_size,
-            num_windows=num_windows,
-            positional_encoding_size=positional_encoding_size,
-            drop_path_rate=drop_path,
-            window_block_indexes=window_block_indexes,
-        )
+        # The second projector may use its own levels (detrpose_v2: P3/P4/P5 for the pose stream only).
+        cross_attn_scale = cross_attn_projector_scale or self.projector_scale
+        assert sorted(cross_attn_scale) == list(cross_attn_scale), "cross_attn_projector_scale must be ascending."
+        self.encoder: DinoV2 | DinoV3ConvNeXt | DinoV3ViT
+        self.projector: MultiScaleProjector | StageProjector
+        self.cross_attn_projector: MultiScaleProjector | StageProjector | None
+
+        if is_convnext_encoder(name):
+            # DINOv3 ConvNeXt: one stage per pyramid level (P3/P4/P5 <- stages 1/2/3), see dinov3_convnext.py.
+            # out_feature_indexes are ConvNeXt stage indices here. The hub weights load when no RF-DETR checkpoint
+            # will fill the encoder, or when load_encoder_weights asks for them (warm start from another backbone).
+            levels = list(self.projector_scale) + (list(cross_attn_scale) if dual_projector else [])
+            needed = sorted({level_to_stage(level) for level in levels})
+            out_stages = sorted(out_feature_indexes) if out_feature_indexes else needed
+            missing = set(needed) - set(out_stages)
+            assert not missing, f"out_feature_indexes {out_stages} lack ConvNeXt stages {sorted(missing)}."
+            self.encoder = DinoV3ConvNeXt(
+                size=name[len(CONVNEXT_ENCODER_PREFIX) :],
+                out_stages=out_stages,
+                load_weights=load_dinov2_weights or load_encoder_weights,
+                drop_path_rate=drop_path,
+                gradient_checkpointing=gradient_checkpointing,
+            )
+            if freeze_encoder:
+                for param in self.encoder.parameters():
+                    param.requires_grad = False
+            channels = self.encoder._out_feature_channels
+            self.projector = StageProjector(
+                channels, out_stages, list(self.projector_scale), out_channels, layer_norm, rms_norm
+            )
+            self.cross_attn_projector = (
+                StageProjector(channels, out_stages, list(cross_attn_scale), out_channels, layer_norm, rms_norm)
+                if dual_projector
+                else None
+            )
+            self._export = False
+            return
+
+        if is_dinov3_vit_encoder(name):
+            # DINOv3 ViT: one stride-16 map per out_feature_indexes entry, read by the same projector as DINOv2. The
+            # hub weights load when no RF-DETR checkpoint will fill the encoder, or when load_encoder_weights asks
+            # for them (warm start from a checkpoint with another backbone).
+            self.encoder = DinoV3ViT(
+                size=name[len(VIT_ENCODER_PREFIX) :],
+                out_feature_indexes=out_feature_indexes,
+                load_weights=load_dinov2_weights or load_encoder_weights,
+                patch_size=patch_size,
+                num_windows=num_windows,
+                window_block_indexes=window_block_indexes,
+                drop_path_rate=drop_path,
+                gradient_checkpointing=gradient_checkpointing,
+                shape=target_shape,
+            )
+        else:
+            # an example name here would be "dinov2_base" or "dinov2_registers_windowed_base"
+            # if "registers" is in the name, then use_registers is set to True, otherwise it is set to False
+            # similarly, if "windowed" is in the name, then use_windowed_attn is set to True, otherwise it is set to
+            # False
+            # the last part of the name should be the size
+            # and the start should be dinov2
+            name_parts = name.split("_")
+            assert name_parts[0] == "dinov2"
+            # name_parts[-1]
+            use_registers = False
+            if "registers" in name_parts:
+                use_registers = True
+                name_parts.remove("registers")
+            use_windowed_attn = False
+            if "windowed" in name_parts:
+                use_windowed_attn = True
+                name_parts.remove("windowed")
+            assert len(name_parts) == 2, (
+                "name should be dinov2, then either registers, windowed, both, or none, then the size"
+            )
+            self.encoder = DinoV2(
+                size=name_parts[-1],
+                out_feature_indexes=out_feature_indexes,
+                shape=target_shape,
+                use_registers=use_registers,
+                use_windowed_attn=use_windowed_attn,
+                gradient_checkpointing=gradient_checkpointing,
+                load_dinov2_weights=load_dinov2_weights,
+                patch_size=patch_size,
+                num_windows=num_windows,
+                positional_encoding_size=positional_encoding_size,
+                drop_path_rate=drop_path,
+                window_block_indexes=window_block_indexes,
+            )
         # build encoder + projector as backbone module
         if freeze_encoder:
             for param in self.encoder.parameters():
                 param.requires_grad = False
 
-        self.projector_scale = projector_scale
-        assert self.projector_scale is not None and len(self.projector_scale) > 0
-        # x[0]
-        assert sorted(self.projector_scale) == self.projector_scale, (
-            "only support projector scale P3/P4/P5 in ascending order."
-        )
         level2scalefactor = dict(P3=2.0, P4=1.0, P5=0.5)
         scale_factors = [level2scalefactor[lvl] for lvl in self.projector_scale]
 
@@ -119,9 +183,6 @@ class Backbone(BackboneBase):
             layer_norm=layer_norm,
             rms_norm=rms_norm,
         )
-        # The second projector may use its own levels (detrpose_v2: P3/P4/P5 for the pose stream only).
-        cross_attn_scale = cross_attn_projector_scale or self.projector_scale
-        assert sorted(cross_attn_scale) == list(cross_attn_scale), "cross_attn_projector_scale must be ascending."
         self.cross_attn_projector = (
             MultiScaleProjector(
                 in_channels=self.encoder._out_feature_channels,
@@ -216,6 +277,8 @@ class Backbone(BackboneBase):
         return out_feats, out_masks, cross_attn_feats
 
     def get_named_param_lr_pairs(self, args: Any, prefix: str = "backbone.0") -> dict[str, dict[str, Any]]:
+        if isinstance(self.encoder, DinoV3ConvNeXt):
+            return convnext_param_groups(self.encoder, args, prefix=f"{prefix}.encoder")
         num_layers = args.out_feature_indexes[-1] + 1
         backbone_key = "backbone.0.encoder"
         named_param_lr_pairs = {}
@@ -232,6 +295,8 @@ class Backbone(BackboneBase):
                     * args.lr_component_decay**2
                 )
                 wd = args.weight_decay * get_dinov2_weight_decay_rate(n)
+                if isinstance(self.encoder, DinoV3ViT) and "layer_scale" in n:
+                    wd = 0.0  # DINOv3 ViT names its layer scale ``layer_scale<i>.lambda1`` (DINOv2: ``gamma``)
                 named_param_lr_pairs[n] = {
                     "params": p,
                     "lr": lr,

@@ -1,4 +1,9 @@
 # ------------------------------------------------------------------------
+# COMET3D: modified for the DINOv3 ConvNeXt and ViT backbones (warm start across backbones)
+# Copyright (c) 2026 Ashesh Vasalya (avasalya, asheshvasalya@gmail.com). All Rights Reserved.
+# Adapted from RF-DETR (original notice below). Licensed under the Apache License, Version 2.0
+# ------------------------------------------------------------------------
+# ------------------------------------------------------------------------
 # RF-DETR
 # Copyright (c) 2025 Roboflow. All Rights Reserved.
 # Licensed under the Apache License, Version 2.0 [see LICENSE for details]
@@ -171,6 +176,53 @@ def _filter_intentional_keys(keys: list[str]) -> list[str]:
         return any(key.startswith(pat) or f".{pat}" in key for pat in intentional_patterns)
 
     return [k for k in keys if not _is_intentional(k)]
+
+
+def drop_foreign_backbone(checkpoint_state: dict[str, Any], model_state: dict[str, Any]) -> bool:
+    """Drop the backbone weights of a checkpoint whose encoder is a different family from the model's.
+
+    A checkpoint trained with the DINOv2 ViT shares no encoder parameter name with a DINOv3 ConvNeXt model, and only
+    the token names (``embeddings.cls_token``, ``embeddings.mask_token``) with a DINOv3 ViT model. The encoder is
+    foreign when the checkpoint has fewer than half of the model's encoder parameter names (the same family has all
+    of them). Its projector was also built for the other encoder's features, so every ``backbone.0.*`` weight is
+    dropped; the decoder and heads still load. The model's encoder then keeps its own (hub) weights and the projector
+    starts fresh.
+
+    Args:
+        checkpoint_state: The checkpoint's ``"model"`` dict (mutated in place).
+        model_state: The model's ``state_dict()``.
+
+    Returns:
+        True when backbone weights were dropped.
+
+    Examples:
+        >>> ckpt = {"backbone.0.encoder.a": 1, "backbone.0.projector.p": 2, "transformer.w": 3}
+        >>> drop_foreign_backbone(ckpt, {"backbone.0.encoder.b": 0, "transformer.w": 0})
+        True
+        >>> sorted(ckpt)
+        ['transformer.w']
+        >>> same = {"backbone.0.encoder.a": 1, "backbone.0.encoder.b": 2}
+        >>> drop_foreign_backbone(same, {"backbone.0.encoder.a": 0, "backbone.0.encoder.b": 0})
+        False
+        >>> tokens_only = {"backbone.0.encoder.cls": 1, "backbone.0.encoder.x": 2}
+        >>> model = {"backbone.0.encoder.cls": 0, "backbone.0.encoder.y": 0, "backbone.0.encoder.z": 0}
+        >>> drop_foreign_backbone(tokens_only, model)
+        True
+    """
+    encoder_prefix = "backbone.0.encoder."
+    ckpt_encoder = {k for k in checkpoint_state if k.startswith(encoder_prefix)}
+    model_encoder = {k for k in model_state if k.startswith(encoder_prefix)}
+    if not ckpt_encoder or not model_encoder or 2 * len(ckpt_encoder & model_encoder) >= len(model_encoder):
+        return False
+    dropped = [k for k in checkpoint_state if k.startswith("backbone.0.")]
+    for key in dropped:
+        del checkpoint_state[key]
+    logger.warning(
+        "Checkpoint backbone differs from the model's encoder: dropped %d backbone.0.* weights (encoder and "
+        "projector); decoder and heads still load, the projector starts from scratch.",
+        len(dropped),
+    )
+    return True
 
 
 def _warn_on_partial_load(incompatible: Any, pretrain_weights_path: str) -> None:
@@ -424,7 +476,9 @@ def load_pretrain_weights(
                 else:
                     class_names = [name for name in iterator if isinstance(name, str)]
 
-    validate_checkpoint_compatibility(checkpoint, mc)
+    # Another backbone family (e.g. DINOv2 checkpoint -> DINOv3 ConvNeXt model): its patch size does not apply.
+    foreign_backbone = drop_foreign_backbone(checkpoint["model"], nn_model.state_dict())
+    validate_checkpoint_compatibility(checkpoint, mc, check_patch_size=not foreign_backbone)
 
     # Determine whether the user explicitly set num_classes on the ModelConfig.
     # "num_classes" in model_fields_set is True only when the field was explicitly provided
@@ -693,6 +747,19 @@ def load_pretrain_weights(
                 missing_keys=[k for k in incompatible.missing_keys if not nn_model.is_part_branch_parameter(k)],
                 unexpected_keys=list(incompatible.unexpected_keys),
             )
+    # Keypoint fine map (keypoint_fine_stride) adds ``transformer.kp_fine_map.*`` weights: new to every checkpoint
+    # trained without it, where they keep their start state (the fine map is then the projector's map resized).
+    kp_fine_missing = [k for k in incompatible.missing_keys if k.startswith("transformer.kp_fine_map.")]
+    if kp_fine_missing:
+        logger.info(
+            "load_pretrain_weights: keypoint-fine-map weights are new to this checkpoint and keep their start "
+            "state (%d tensors).",
+            len(kp_fine_missing),
+        )
+        incompatible = SimpleNamespace(
+            missing_keys=[k for k in incompatible.missing_keys if k not in kp_fine_missing],
+            unexpected_keys=list(incompatible.unexpected_keys),
+        )
     _warn_on_partial_load(incompatible, pretrain_weights)
 
     if should_restore_config_keypoint_schema and hasattr(nn_model, "reinitialize_keypoint_head"):

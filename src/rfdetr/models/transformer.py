@@ -311,6 +311,7 @@ class Transformer(nn.Module):
         keypoint_part_anchors: Sequence[Sequence[int]] | None = None,
         keypoint_part_anchor_units: bool = False,
         keypoint_part_fine_stride: int = 0,
+        keypoint_fine_stride: int = 0,
     ) -> None:
         super().__init__()
         self.encoder = None
@@ -490,6 +491,24 @@ class Transformer(nn.Module):
             if num_feature_levels != 1:
                 raise ValueError("keypoint_part_fine_stride needs a single feature level (num_feature_levels=1)")
             self.part_fine_map = PartFineMap(d_model, int(keypoint_part_fine_stride))
+        # Keypoint fine map (``keypoint_fine_stride``, 8 or 4; 0 = off): every keypoint token of the GroupPose keypoint
+        # blocks reads this map in place of the projector's, and so does the part branch when there is one (people
+        # and part units). Same module as the part fine map, here trained with the whole model; its name does not
+        # start with ``part_``, so it is no part-branch weight.
+        self.kp_fine_map: PartFineMap | None = None
+        if keypoint_fine_stride:
+            if not (use_grouppose_keypoints and keypoint_decoder == "grouppose" and keypoint_cross_attn):
+                raise ValueError("keypoint_fine_stride needs the GroupPose keypoint decoder with keypoint_cross_attn")
+            if keypoint_part_fine_stride:
+                raise ValueError(
+                    "keypoint_fine_stride cannot be combined with keypoint_part_fine_stride: with keypoint_fine_stride "
+                    "the part branch reads the keypoint fine map"
+                )
+            if not lite_refpoint_refine:
+                raise ValueError("keypoint_fine_stride needs lite_refpoint_refine=True")
+            if num_feature_levels != 1:
+                raise ValueError("keypoint_fine_stride needs a single feature level (num_feature_levels=1)")
+            self.kp_fine_map = PartFineMap(d_model, int(keypoint_fine_stride))
 
         self._export = False
         self._cuda_graph_spatial_shapes: dict[tuple[torch.device, tuple[tuple[int, int], ...]], Tensor] | None = None
@@ -642,25 +661,27 @@ class Transformer(nn.Module):
             device=srcs[0].device, dtype=torch.long
         )
 
-    def _part_memory(
+    def _fine_memory(
         self,
+        fine_map: PartFineMap | None,
         srcs: Sequence[Tensor],
         cross_attn_srcs: Sequence[Tensor] | None,
         part_image: Tensor | None,
         part_image_mask: Tensor | None,
         padded: bool,
     ) -> PartMemory | None:
-        """Part fine map: what the part branch reads in place of the frozen map; ``None`` without a fine map.
+        """What is read in place of the projector's map with ``fine_map``; ``None`` without a fine map.
 
-        The semantic input is the map the keypoint blocks read: the second projector's when there is one, else the
-        decoder's. ``padded`` says whether the batch has padding masks (False in export).
+        ``fine_map`` is the part fine map (read by the part branch) or the keypoint fine map (read by every keypoint
+        token). The semantic input is the map the keypoint blocks read: the second projector's when there is one,
+        else the decoder's. ``padded`` says whether the batch has padding masks (False in export).
         """
-        if self.part_fine_map is None:
+        if fine_map is None:
             return None
         if part_image is None:
-            raise ValueError("keypoint_part_fine_stride: the transformer needs the input images (part_image)")
+            raise ValueError("fine map: the transformer needs the input images (part_image)")
         semantic = cross_attn_srcs[0] if cross_attn_srcs is not None else srcs[0]
-        fine = self.part_fine_map(part_image, getattr(semantic, "tensors", semantic))
+        fine = fine_map(part_image, getattr(semantic, "tensors", semantic))
         _, _, height, width = fine.shape
         spatial_shapes_hw = [(height, width)]
         spatial_shapes = self._spatial_shapes([fine], spatial_shapes_hw)
@@ -668,7 +689,7 @@ class Transformer(nn.Module):
         valid_ratios: Tensor | None = None
         if padded:
             if part_image_mask is None:
-                raise ValueError("keypoint_part_fine_stride: padded batches need the images' mask (part_image_mask)")
+                raise ValueError("fine map: padded batches need the images' mask (part_image_mask)")
             # The backbone's rule for a feature map's mask: nearest resize of the image mask.
             mask = F.interpolate(part_image_mask[None].float(), size=(height, width)).to(torch.bool)[0]
             key_padding_mask = mask.flatten(1)
@@ -937,8 +958,9 @@ class Transformer(nn.Module):
             image_size: Input ``(H, W)`` in pixels (``detrpose_v2`` CDN noise scale).
             part_unit_boxes: Part units (training, ``keypoint_part_anchor_units``): per part, ``[B, M, 4]`` boxes or
                 ``None`` (see ``rfdetr.models.part_units.PartUnits.boxes``).
-            part_image: Part fine map (``keypoint_part_fine_stride``): the input images ``(bs, 3, H, W)``.
-            part_image_mask: Part fine map: the images' padding mask ``(bs, H, W)``; ``None`` when ``masks`` is.
+            part_image: Fine map (``keypoint_part_fine_stride`` or ``keypoint_fine_stride``): the input images
+                ``(bs, 3, H, W)``.
+            part_image_mask: Fine map: the images' padding mask ``(bs, H, W)``; ``None`` when ``masks`` is.
 
         Returns:
             ``(hs, references, memory_ts, boxes_ts)``, followed by ``(keypoint_hs, enc_kp_predictions,
@@ -1230,6 +1252,15 @@ class Transformer(nn.Module):
                     self.part_unit_no_person,
                     self.part_keypoint_query_initializer(self.part_unit_no_person),
                 )
+            part_memory = self._fine_memory(
+                self.part_fine_map, srcs, cross_attn_srcs, part_image, part_image_mask, masks is not None
+            )
+            kp_memory = self._fine_memory(
+                self.kp_fine_map, srcs, cross_attn_srcs, part_image, part_image_mask, masks is not None
+            )
+            if kp_memory is not None and self.keypoint_part_branch:
+                # Keypoint fine map with a part branch: the branch (people and part units) reads the same map.
+                part_memory = kp_memory
             decoder_outputs = self.decoder(
                 tgt,
                 decoder_memory,
@@ -1245,7 +1276,8 @@ class Transformer(nn.Module):
                 kp_cross_attn_memory=kp_cross_attn_memory,
                 part_unit_boxes=part_unit_boxes if run_part_units else None,
                 part_unit_queries=part_unit_queries,
-                part_memory=self._part_memory(srcs, cross_attn_srcs, part_image, part_image_mask, masks is not None),
+                part_memory=part_memory,
+                kp_memory=kp_memory,
                 pose_step=(
                     (lambda layer_id, output: self._pose_step(pose_state, layer_id, output))
                     if pose_state is not None
@@ -1693,6 +1725,7 @@ class TransformerDecoder(nn.Module):
         part_unit_boxes: Sequence[Tensor | None] | None = None,
         part_unit_queries: tuple[Tensor, Tensor] | None = None,
         part_memory: PartMemory | None = None,
+        kp_memory: PartMemory | None = None,
     ) -> Tensor | tuple[Any, ...]:
         assert refpoints_unsigmoid is not None
         if pose_step is not None and self.enable_keypoint_processing:
@@ -1758,6 +1791,19 @@ class TransformerDecoder(nn.Module):
                 obj_center, refpoints_input, query_pos, _query_sine_embed = get_reference(refpoints_unsigmoid.sigmoid())
 
         detrpose = self.enable_keypoint_processing and self.keypoint_decoder == "detrpose"
+        # Keypoint fine map: the keypoint blocks read ``kp_memory`` with the person boxes as reference, scaled by
+        # the fine map's own valid ratios (as ``get_reference`` does for the projector's map).
+        kp_fine_reference: Tensor | None = None
+        if kp_memory is not None:
+            if not self.enable_keypoint_processing or detrpose:
+                raise ValueError("kp_memory needs the GroupPose keypoint blocks")
+            if not self.lite_refpoint_refine:
+                raise ValueError("kp_memory needs lite_refpoint_refine")
+            if self._export or kp_memory.valid_ratios is None:
+                kp_fine_reference = obj_center[:, :, None]
+            else:
+                kp_valid_ratios = kp_memory.valid_ratios
+                kp_fine_reference = obj_center[:, :, None] * torch.cat([kp_valid_ratios, kp_valid_ratios], -1)[:, None]
         kp_ref_offset = None
         intermediate_kp_ref_offsets = []
         if detrpose:
@@ -1804,6 +1850,8 @@ class TransformerDecoder(nn.Module):
                     keypoint_class_mask=self.keypoint_class_mask,
                     kp_cross_attn_memory=kp_cross_attn_memory,
                     kp_reference_points=kp_reference_points,
+                    kp_fine=kp_memory,
+                    kp_fine_reference=kp_fine_reference,
                 )
                 if self.part_anchor_groups:
                     output, keypoint_tgt, person_queries = layer_outputs
@@ -2334,6 +2382,8 @@ class TransformerDecoderLayer(nn.Module):
         keypoint_class_mask: Tensor | None = None,  # [1 + K, 1 + K]
         kp_cross_attn_memory: Tensor | None = None,
         kp_reference_points: Tensor | None = None,  # detrpose: [B, N * (1 + K), L, 4]
+        kp_fine: PartMemory | None = None,  # keypoint fine map: what the keypoint block reads
+        kp_fine_reference: Tensor | None = None,  # keypoint fine map: [B, N, 1, 4] person boxes on that map
     ) -> Tensor | tuple[Tensor, ...]:
         bs, num_queries, _ = tgt.shape
 
@@ -2401,6 +2451,15 @@ class TransformerDecoderLayer(nn.Module):
                 keypoint_class_mask, reference_points, memory, kp_cross_attn_memory, spatial_shapes, spatial_shapes_hw,
                 level_start_index, memory_key_padding_mask,
             )
+            if kp_fine is not None:
+                # Keypoint fine map: the keypoint tokens (and a part branch run in this layer) read it in place of
+                # the projector's map.
+                if kp_fine_reference is None:
+                    raise ValueError("kp_fine needs kp_fine_reference")
+                shared = (
+                    keypoint_class_mask, kp_fine_reference, kp_fine.memory, None, kp_fine.spatial_shapes,
+                    kp_fine.spatial_shapes_hw, kp_fine.level_start_index, kp_fine.key_padding_mask,
+                )
             if self.part_branch is None:
                 return self._grouppose_keypoint_block(self, tgt, query_pos, keypoint_tgt, keypoint_pos, *shared, True)
             if self.part_anchor:
@@ -2442,6 +2501,8 @@ class TransformerDecoderLayer(nn.Module):
         keypoint_class_mask: Tensor | None = None,
         kp_cross_attn_memory: Tensor | None = None,
         kp_reference_points: Tensor | None = None,
+        kp_fine: PartMemory | None = None,
+        kp_fine_reference: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, ...]:
         return self.forward_post(
             tgt,
@@ -2460,6 +2521,8 @@ class TransformerDecoderLayer(nn.Module):
             keypoint_class_mask=keypoint_class_mask,
             kp_cross_attn_memory=kp_cross_attn_memory,
             kp_reference_points=kp_reference_points,
+            kp_fine=kp_fine,
+            kp_fine_reference=kp_fine_reference,
         )
 
 
@@ -2510,6 +2573,7 @@ def build_transformer(args: BuilderArgs) -> Transformer:
         keypoint_part_anchors=getattr(args, "keypoint_part_anchors", None),
         keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
         keypoint_part_fine_stride=getattr(args, "keypoint_part_fine_stride", 0),
+        keypoint_fine_stride=getattr(args, "keypoint_fine_stride", 0),
     )
 
 

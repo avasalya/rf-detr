@@ -169,8 +169,11 @@ def _model(
     part_anchors: list[list[int]] | None = None,
     part_units: bool = False,
     box_output: bool = False,
+    freeze: bool = True,
 ) -> LWDETR:
     """LWDETR around a mocked backbone / transformer with a randomised keypoint head, in eval mode.
+
+    ``freeze=False``: the whole model trains with the branch (``keypoint_part_branch_freeze``).
 
     Examples:
         >>> transformer = MagicMock()
@@ -179,6 +182,8 @@ def _model(
         True
         >>> _model(BRANCH_KEYPOINTS, transformer, PART_ANCHORS).keypoint_part_anchors
         [(2, 4), (4, 5)]
+        >>> _model(BRANCH_KEYPOINTS, transformer, PART_ANCHORS, freeze=False).keypoint_part_branch_freeze
+        False
     """
     torch.manual_seed(3)
     features = [NestedTensor(torch.zeros(2, HIDDEN, 4, 4), torch.zeros(2, 4, 4, dtype=torch.bool))]
@@ -204,6 +209,7 @@ def _model(
         keypoint_part_anchor_units=part_units,
         keypoint_part_anchor_noise=0.0,
         keypoint_part_anchor_box_output=box_output,
+        keypoint_part_branch_freeze=freeze,
     ).eval()
     assert model.keypoint_embed is not None
     for layer in model.keypoint_embed.layers:
@@ -626,6 +632,98 @@ class TestModelPartAnchorBoxOutput:
         """The box output is defined on top of part anchors."""
         with pytest.raises(ValueError, match="keypoint_part_anchor_box_output"):
             _model(BRANCH_KEYPOINTS, _transformer_mock(2 * NUM_KEYPOINTS), box_output=True)
+
+
+def _whole_model(box_output: bool) -> tuple[LWDETR, torch.Tensor]:
+    """``(part-anchor model with the whole model training, its decoder's keypoint tokens)``, in training mode.
+
+    The tokens ``[2, 2, NUM_QUERIES, 2 * NUM_KEYPOINTS, HIDDEN]`` require gradient.
+
+    Examples:
+        >>> model, tokens = _whole_model(box_output=True)
+        >>> model.training, tokens.requires_grad
+        (True, True)
+    """
+    transformer = _transformer_mock(2 * NUM_KEYPOINTS)
+    values = list(transformer.return_value)
+    tokens = values[4].requires_grad_(True)
+    transformer.return_value = tuple(values)
+    model = _model(BRANCH_KEYPOINTS, transformer, PART_ANCHORS, box_output=box_output, freeze=False)
+    _perturb_branch(model)
+    return model.train(), tokens
+
+
+class TestModelPartAnchorsWholeModel:
+    """``keypoint_part_branch_freeze=False``: nothing is frozen and the original keypoints keep their own loss."""
+
+    def test_every_weight_trains(self) -> None:
+        """No parameter is frozen."""
+        model, _ = _whole_model(box_output=True)
+        assert all(parameter.requires_grad for parameter in model.parameters())
+
+    def test_frozen_model_stays_the_default(self) -> None:
+        """Without the option only the branch trains, as before."""
+        model = _model(BRANCH_KEYPOINTS, _transformer_mock(2 * NUM_KEYPOINTS), PART_ANCHORS)
+        assert model.keypoint_part_branch_freeze
+        assert all(
+            parameter.requires_grad == LWDETR.is_part_branch_parameter(name)
+            for name, parameter in model.named_parameters()
+        )
+
+    @pytest.mark.parametrize("box_output", [False, True])
+    def test_base_keypoints_are_the_original_models(self, box_output: bool) -> None:
+        """``pred_keypoints_base`` holds what the model outputs with the branch switched off, for every layer."""
+        model, _ = _whole_model(box_output)
+        out = model(torch.ones(2, 3, 8, 8))
+        model.part_branch_route = False
+        with torch.no_grad():
+            original = model(torch.ones(2, 3, 8, 8))
+        torch.testing.assert_close(out["pred_keypoints_base"], original["pred_keypoints"])
+        assert len(out["aux_outputs"]) == 1
+        torch.testing.assert_close(
+            out["aux_outputs"][0]["pred_keypoints_base"], original["aux_outputs"][0]["pred_keypoints"]
+        )
+
+    def test_branch_keypoints_differ_from_the_base_ones(self) -> None:
+        """The output's branch keypoints are the branch's; every other keypoint equals the base one."""
+        model, _ = _whole_model(box_output=True)
+        out = model(torch.ones(2, 3, 8, 8))
+        other = [index for index in range(NUM_KEYPOINTS) if index not in BRANCH_KEYPOINTS]
+        assert torch.equal(out["pred_keypoints"][:, :, other], out["pred_keypoints_base"][:, :, other])
+        assert not torch.allclose(
+            out["pred_keypoints"][:, :, BRANCH_KEYPOINTS, :7], out["pred_keypoints_base"][:, :, BRANCH_KEYPOINTS, :7]
+        )
+
+    def test_base_loss_trains_the_branch_keypoints_only(self) -> None:
+        """Gradient of the base keypoints reaches the original tokens of the branch's keypoints and nothing else:
+        the other keypoints are trained through ``pred_keypoints`` already, the branch tokens are not involved."""
+        model, tokens = _whole_model(box_output=True)
+        out = model(torch.ones(2, 3, 8, 8))
+        out["pred_keypoints_base"].sum().backward()
+        gradient = tokens.grad[-1]  # last layer: [B, N, 2K, C]
+        other = [index for index in range(NUM_KEYPOINTS) if index not in BRANCH_KEYPOINTS]
+        assert bool(gradient[:, :, BRANCH_KEYPOINTS].abs().sum() > 0)
+        assert not bool(gradient[:, :, other].any())
+        assert not bool(gradient[:, :, NUM_KEYPOINTS:].any())
+
+    def test_no_base_keypoints_outside_training(self) -> None:
+        """Evaluation and the frozen model output no ``pred_keypoints_base``."""
+        model, _ = _whole_model(box_output=True)
+        with torch.no_grad():
+            assert "pred_keypoints_base" not in model.eval()(torch.ones(2, 3, 8, 8))
+        frozen = _model(BRANCH_KEYPOINTS, _transformer_mock(2 * NUM_KEYPOINTS), PART_ANCHORS).train()
+        with torch.no_grad():
+            assert "pred_keypoints_base" not in frozen(torch.ones(2, 3, 8, 8))
+
+    def test_needs_part_anchors(self) -> None:
+        """Without part anchors the original keypoints of the branch would have no loss: refused."""
+        with pytest.raises(ValueError, match="keypoint_part_anchors"):
+            _model(BRANCH_KEYPOINTS, _transformer_mock(2 * NUM_KEYPOINTS), freeze=False)
+
+    def test_needs_a_part_branch(self) -> None:
+        """The option has no meaning without a part branch."""
+        with pytest.raises(ValueError, match="keypoint_part_branch"):
+            _model(None, _transformer_mock(NUM_KEYPOINTS), freeze=False)
 
 
 def _unit_boxes() -> list[torch.Tensor | None]:

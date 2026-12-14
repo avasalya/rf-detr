@@ -157,6 +157,22 @@ class TestGetParamDict:
 
         assert merged == {id(g["params"]): hyperparameters(g) for g in _build_param_dicts(args, model)}
 
+    def test_norms_and_biases_outside_the_encoder_lose_weight_decay(
+        self, nano_model_and_args: tuple[LWDETR, Any]
+    ) -> None:
+        """``weight_decay_norm_bias=False``: decoder biases and norms get 0, decoder linear weights keep the default."""
+        model, args = nano_model_and_args
+        off = copy.copy(args)
+        off.weight_decay_norm_bias = False
+        names = {id(p): n for n, p in model.named_parameters()}
+        decay = {names[id(g["params"])]: g.get("weight_decay") for g in _build_param_dicts(off, model)}
+        decoder = {n: v for n, v in decay.items() if "transformer.decoder" in n}
+
+        assert all(v == 0.0 for n, v in decoder.items() if n.endswith(".bias") or ".norm" in n)
+        assert any(v is None for n, v in decoder.items() if n.endswith(".weight") and ".norm" not in n)
+        default = _build_param_dicts(args, model)
+        assert all("weight_decay" not in g for g in default if "transformer.decoder" in names[id(g["params"])])
+
     def test_frozen_parameters_are_excluded(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
         """`configure_optimizers` no longer filters the groups, so the grouping itself must drop frozen tensors."""
         model, args = nano_model_and_args

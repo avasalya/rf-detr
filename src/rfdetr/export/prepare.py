@@ -34,6 +34,7 @@ from rfdetr.datasets.transforms import Normalize
 from rfdetr.export._backend import _BackboneExport
 from rfdetr.models.backbone.backbone import Backbone
 from rfdetr.models.backbone.dinov2 import DinoV2
+from rfdetr.models.backbone.dinov3_vit import DinoV3ViT
 from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
@@ -277,7 +278,7 @@ def prepare_export_graph(
     # DINOv2's antialiased bicubic interpolation, which has no ONNX symbolic (`aten::_upsample_bicubic2d_aa`
     # is unsupported). Precomputing here (outside the trace) keeps that op out of the traced graph.
     for backbone_module in model.modules():
-        if isinstance(backbone_module, DinoV2):
+        if isinstance(backbone_module, (DinoV2, DinoV3ViT)):  # DINOv3 ViT: rotary angles precomputed for the shape
             backbone_module.shape = shape
             backbone_module.export()
 

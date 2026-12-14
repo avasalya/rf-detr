@@ -12,7 +12,13 @@ import torch
 
 from rfdetr.models.criterion import SetCriterion
 from rfdetr.models.heads.keypoints import compute_l1_keypoint_loss
-from rfdetr.models.part_units import build_part_units, noised_boxes, part_only_instances, strip_part_only
+from rfdetr.models.part_units import (
+    build_part_units,
+    noised_boxes,
+    part_only_images,
+    part_only_instances,
+    strip_part_only,
+)
 
 NUM_KEYPOINTS = 6
 GROUPS = [[2, 4], [4, 6]]  # two parts of two keypoints each; keypoints 0, 1 belong to no part
@@ -110,6 +116,19 @@ class TestStripPartOnly:
         assert strip_part_only(targets, GROUPS)[1] is targets[1]
 
 
+class TestPartOnlyImages:
+    """An image with a part-only instance shows a person without a person label."""
+
+    def test_image_with_a_part_only_instance_is_marked(self) -> None:
+        """Image 0 of ``_targets()`` holds a part-only instance, image 1 does not."""
+        assert part_only_images(_targets(), GROUPS).tolist() == [True, False]
+
+    def test_image_without_instances_is_not_marked(self) -> None:
+        """An empty image and an image without keypoints are ordinary images."""
+        empty = {"labels": torch.zeros(0, dtype=torch.int64), "keypoints": torch.zeros(0, NUM_KEYPOINTS, 3)}
+        assert part_only_images([empty, {"labels": torch.tensor([0])}], GROUPS).tolist() == [False, False]
+
+
 class TestBuildPartUnits:
     """One unit per labelled part: its box, its instance's keypoints restricted to the part, its instance's area."""
 
@@ -205,19 +224,23 @@ class _MatcherStub:
         return indices
 
 
-def _criterion(part_unit_groups: list[list[int]] | None, group_detr: int = 1) -> SetCriterion:
-    """Keypoint-only criterion with a stub matcher, in training mode.
+def _criterion(
+    part_unit_groups: list[list[int]] | None, group_detr: int = 1, losses: tuple[str, ...] = ("keypoints",)
+) -> SetCriterion:
+    """Criterion with a stub matcher, in training mode (keypoint loss only unless ``losses`` says otherwise).
 
     Examples:
         >>> _criterion(GROUPS).part_unit_groups
         [[2, 4], [4, 6]]
+        >>> _criterion(GROUPS, losses=("labels",)).losses
+        ['labels']
     """
     return SetCriterion(
         num_classes=2,
         matcher=_MatcherStub(),
         weight_dict={},
         focal_alpha=0.25,
-        losses=["keypoints"],
+        losses=list(losses),
         group_detr=group_detr,
         num_keypoints_per_class=[NUM_KEYPOINTS],
         part_unit_groups=part_unit_groups,
@@ -347,6 +370,103 @@ class TestCriterionPartUnits:
         actual = _criterion(GROUPS).eval()(single, targets)
         for key in KEYS:
             assert torch.equal(actual[key], expected[key])
+
+
+class TestCriterionPartOnlyImages:
+    """The class scores of an image with part-only instances are not trained (its people have no person label)."""
+
+    @pytest.mark.parametrize("with_aux", [False, True])
+    def test_class_loss_has_no_gradient_on_part_only_images(self, with_aux: bool) -> None:
+        """Image 0 holds a part-only instance: no gradient for its scores; image 1 is trained as usual."""
+        outputs = _outputs(with_units=False, with_aux=with_aux)
+        layers = [outputs, *outputs.get("aux_outputs", [])]
+        for layer in layers:
+            layer["pred_logits"].requires_grad_(True)
+        losses = _criterion(GROUPS, losses=("labels",))(outputs, _targets())
+        sum(value for key, value in losses.items() if key.startswith("loss_ce")).backward()
+        for layer in layers:
+            gradient = layer["pred_logits"].grad
+            assert not bool(gradient[0].any())
+            assert bool(gradient[1].abs().sum() > 0)
+
+    def test_encoder_scores_are_covered(self) -> None:
+        """The two-stage encoder's scores of the image get no gradient either."""
+        outputs = _outputs(with_units=False)
+        outputs["enc_outputs"] = {
+            "pred_logits": torch.zeros(2, 3, 2, requires_grad=True),
+            "pred_boxes": torch.rand(2, 3, 4).clamp(0.05, 0.95),
+        }
+        losses = _criterion(GROUPS, losses=("labels",))(outputs, _targets())
+        losses["loss_ce_enc"].backward()
+        gradient = outputs["enc_outputs"]["pred_logits"].grad
+        assert not bool(gradient[0].any()) and bool(gradient[1].abs().sum() > 0)
+
+    def test_class_loss_without_part_units_is_unchanged(self) -> None:
+        """A criterion without part units trains every image's scores."""
+        outputs = _outputs(with_units=False)
+        outputs["pred_logits"].requires_grad_(True)
+        _criterion(None, losses=("labels",))(outputs, _targets())["loss_ce"].backward()
+        assert bool((outputs["pred_logits"].grad.abs().sum(dim=(1, 2)) > 0).all())
+
+    def test_outputs_are_not_modified(self) -> None:
+        """The caller's output dictionary keeps its own score tensor."""
+        outputs = _outputs(with_units=False)
+        logits = outputs["pred_logits"].requires_grad_(True)
+        _criterion(GROUPS, losses=("labels",))(outputs, _targets())
+        assert outputs["pred_logits"] is logits
+
+
+class TestCriterionBaseKeypoints:
+    """``pred_keypoints_base`` (part branch, whole model trained): the original keypoints' loss joins the keys."""
+
+    @staticmethod
+    def _with_base(with_aux: bool) -> dict:
+        """Outputs with base keypoints for every layer.
+
+        Examples:
+            >>> TestCriterionBaseKeypoints._with_base(with_aux=True)["aux_outputs"][0]["pred_keypoints_base"].shape
+            torch.Size([2, 3, 6, 8])
+        """
+        outputs = _outputs(with_units=False, with_aux=with_aux)
+        torch.manual_seed(5)
+        for layer in [outputs, *outputs.get("aux_outputs", [])]:
+            layer["pred_keypoints_base"] = torch.randn(2, 3, NUM_KEYPOINTS, 8, requires_grad=True)
+        return outputs
+
+    def test_base_loss_is_added_under_the_same_keys(self) -> None:
+        """Every key = loss of the output's keypoints + loss of the base keypoints, in every layer."""
+        outputs = self._with_base(with_aux=True)
+        targets = strip_part_only(_targets(), GROUPS)
+        plain = {key: value for key, value in outputs.items() if key != "pred_keypoints_base"}
+        plain["aux_outputs"] = [{k: v for k, v in outputs["aux_outputs"][0].items() if k != "pred_keypoints_base"}]
+        swapped = dict(plain, pred_keypoints=outputs["pred_keypoints_base"])
+        swapped["aux_outputs"] = [
+            dict(plain["aux_outputs"][0], pred_keypoints=outputs["aux_outputs"][0]["pred_keypoints_base"])
+        ]
+        first = _criterion(None)(plain, targets)
+        second = _criterion(None)(swapped, targets)
+        actual = _criterion(None)(outputs, targets)
+        for key in (*KEYS, *(key + "_0" for key in KEYS)):
+            torch.testing.assert_close(actual[key], first[key] + second[key])
+
+    def test_base_loss_reaches_the_base_keypoints(self) -> None:
+        """The added loss has a gradient for the matched queries' base keypoints."""
+        outputs = self._with_base(with_aux=False)
+        losses = _criterion(GROUPS)(outputs, _targets())
+        sum(losses[key] for key in KEYS).backward()
+        gradient = outputs["pred_keypoints_base"].grad
+        assert bool(gradient[0, 0].abs().sum() > 0) and bool(gradient[1, 0].abs().sum() > 0)
+        assert not bool(gradient[:, 1:].any())  # one person per image after the part-only instance is removed
+
+    def test_base_equal_to_the_output_doubles_the_loss(self) -> None:
+        """Base keypoints equal to the output's give twice the plain loss; without the entry it is the plain one."""
+        outputs = _outputs(with_units=False)
+        targets = strip_part_only(_targets(), GROUPS)
+        with_base = dict(outputs, pred_keypoints_base=outputs["pred_keypoints"])
+        doubled = _criterion(None)(with_base, targets)
+        plain = _criterion(None)(outputs, targets)
+        for key in KEYS:
+            torch.testing.assert_close(doubled[key], 2 * plain[key])
 
 
 @pytest.mark.parametrize("scale", [0.0, -1.0])

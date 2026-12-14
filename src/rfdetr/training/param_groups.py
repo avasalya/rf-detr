@@ -58,6 +58,22 @@ def get_vit_weight_decay_rate(name: str, weight_decay_rate: float = 1.0) -> floa
     return weight_decay_rate
 
 
+def norm_and_bias_ids(model: nn.Module) -> set[int]:
+    """``id`` of every bias and of every parameter of a normalisation layer (class name contains ``Norm``).
+
+    Examples:
+        >>> model = nn.Sequential(nn.Linear(2, 2), nn.LayerNorm(2), nn.Conv2d(2, 2, 1, bias=False), nn.BatchNorm2d(2))
+        >>> ids = norm_and_bias_ids(model)
+        >>> [id(p) in ids for p in model.parameters()]
+        [False, True, True, True, False, True, True]
+    """
+    ids = {id(p) for n, p in model.named_parameters() if n.rsplit(".", 1)[-1] == "bias"}
+    for module in model.modules():
+        if "norm" in type(module).__name__.lower():
+            ids.update(id(p) for p in module.parameters(recurse=False))
+    return ids
+
+
 def _hyperparameter_key(param_group: dict[str, Any]) -> tuple[tuple[str, str], ...]:
     """Return the hyperparameter overrides of ``param_group``, without its parameters.
 
@@ -124,6 +140,13 @@ def _build_param_dicts(args: Any, model_without_ddp: nn.Module) -> list[dict[str
         if (n not in backbone_named_param_lr_pairs and decoder_key not in n and p.requires_grad)
     ]
     other_param_dicts = [{"params": param, "lr": args.lr} for param in other_params]
+
+    if not getattr(args, "weight_decay_norm_bias", True):
+        # No weight decay on the norms and biases outside the encoder (the encoder's groups already have none).
+        no_decay = norm_and_bias_ids(model_without_ddp)
+        for group in decoder_param_lr_pairs + other_param_dicts:
+            if id(group["params"]) in no_decay:
+                group["weight_decay"] = 0.0
 
     final_param_dicts = other_param_dicts + backbone_param_lr_pairs + decoder_param_lr_pairs
 
