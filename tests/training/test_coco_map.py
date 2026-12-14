@@ -1949,6 +1949,22 @@ class TestClassIdCheck:
         # TorchMetrics squeezes one-element results to 0-d.
         assert result["classes"].reshape(-1).tolist() == [1]
 
+    def test_class_list_is_built_without_torch_unique(self) -> None:
+        """The class IDs of a large label set are sorted and distinct, and ``torch.unique`` is never called.
+
+        ``torch.unique`` scans 32768 or more elements with OpenMP threads into a buffer it does not initialise; the
+        label set here is above that size.
+        """
+        metric = _one_box_metric(1)
+        metric.detection_labels = [torch.tensor([7, 0, 3]).repeat(20_000), torch.tensor([[3, 5]])]
+        metric.groundtruth_labels = [torch.tensor([2]), torch.empty(0, dtype=torch.long)]
+
+        with patch.object(torch, "unique", side_effect=AssertionError("torch.unique must not be used")):
+            classes = metric._observed_classes()
+
+        assert classes == [0, 2, 3, 5, 7]
+        assert all(type(value) is int for value in classes)
+
     def test_out_of_int32_label_raises_and_logs_state(self) -> None:
         """A label beyond int32 fails at the observed stage with the label-state summary in the log."""
         metric = _one_box_metric(1)

@@ -1203,7 +1203,11 @@ class OnePassCocoMeanAveragePrecision(MeanAveragePrecision):
         labels = self.detection_labels + self.groundtruth_labels
         if not labels:
             return []
-        return cast(list[int], torch.unique(torch.cat(labels)).cpu().tolist())
+        # Plain Python, one thread, on purpose. ``torch.unique`` on the CPU sorts and scans 32768 or more elements
+        # with OpenMP threads and fills a buffer it does not initialise from per-thread offsets; a slot no thread
+        # writes keeps whatever was in memory. That is the one multi-threaded step between the merged labels (the
+        # same bytes on every rank) and the class IDs that one rank read as values outside int32.
+        return cast(list[int], sorted(set(torch.cat([t.reshape(-1) for t in labels]).tolist())))
 
     def _per_class_sentinels(self, prefix: str, classes: list[int]) -> dict[str, Tensor]:
         """Return compact negative per-class sentinels when COCO evaluation has no images."""
