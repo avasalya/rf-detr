@@ -1002,9 +1002,13 @@ class TestTransformerBlockTuning:
     @pytest.mark.parametrize("second_projector", [False, True])
     @pytest.mark.parametrize("output", ["queries", "original"])
     def test_frozen_decoder_sends_no_gradient_to_the_maps(self, output: str, second_projector: bool) -> None:
-        """The person tokens and the original keypoint tokens read every map detached."""
+        """The person tokens and the original keypoint tokens read every map detached.
+
+        The original keypoint tokens are a slice of ``cat([original, branch])``: autograd then hands the branch an
+        all-zero gradient, which reaches the maps as exact zeros instead of ``None``.
+        """
         gradients = _map_gradients(isolate=True, output=output, second_projector=second_projector)
-        assert all(gradient is None for gradient in gradients)
+        assert all(gradient is None or not bool(gradient.any()) for gradient in gradients)
 
     @pytest.mark.parametrize("output", ["branch", "units"])
     def test_part_branch_sends_its_gradient_to_the_map(self, output: str) -> None:
