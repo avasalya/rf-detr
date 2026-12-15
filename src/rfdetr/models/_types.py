@@ -59,6 +59,7 @@ class BuilderArgs(Protocol):
     keypoint_part_fine_stride: int
     keypoint_fine_stride: int
     keypoint_part_branch_freeze: bool
+    keypoint_part_branch_tune_blocks: list[int] | None
     dual_projector: bool
     dual_projector_kp_only: bool
     num_keypoints_per_class: list[int]

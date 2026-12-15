@@ -825,6 +825,13 @@ class ModelConfig(BaseConfig):
     # the whole model trains with the branch (new backbone, keypoint fine map); the original keypoints of the
     # branch's parts, which give the part boxes, then keep their own loss.
     keypoint_part_branch_freeze: bool = True
+    # Block tuning (needs keypoint_part_anchors and keypoint_part_branch_freeze=True): these encoder blocks
+    # (zero-based) train in place with the part branch, every other weight stays frozen, and only the part branch's
+    # loss reaches them (the frozen decoder reads the projectors' maps detached). After "S2HAND: Accuracy-Preservation Trade-Offs
+    # for Hand Specialization in Whole-Body Pose Models" (https://arxiv.org/abs/2611.10416): the hand decoder plus
+    # three neighbouring Transformer blocks, picked by their sensitivity to the hand loss
+    # (rfdetr.training.block_fisher, TrainConfig.block_fisher_batches). None = off.
+    keypoint_part_branch_tune_blocks: list[int] | None = None
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -875,6 +882,22 @@ class ModelConfig(BaseConfig):
                 "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False (the keypoint "
                 "fine map is trained with the whole model)."
             )
+        if self.keypoint_part_branch_tune_blocks is not None:
+            blocks = self.keypoint_part_branch_tune_blocks
+            if not blocks or len(set(blocks)) != len(blocks) or min(blocks) < 0:
+                raise ValueError(
+                    f"keypoint_part_branch_tune_blocks needs distinct block indices >= 0, got {blocks}."
+                )
+            if not (self.keypoint_part_branch and self.keypoint_part_anchors and self.keypoint_part_branch_freeze):
+                raise ValueError(
+                    "keypoint_part_branch_tune_blocks needs keypoint_part_branch, keypoint_part_anchors and "
+                    "keypoint_part_branch_freeze=True."
+                )
+            if self.keypoint_part_fine_stride:
+                raise ValueError(
+                    "keypoint_part_branch_tune_blocks cannot be combined with keypoint_part_fine_stride: the part "
+                    "branch must read the projectors' maps."
+                )
         return self
 
     @model_validator(mode="after")
@@ -1371,6 +1394,13 @@ class TrainConfig(BaseConfig):
     # LR of the projectors and the keypoint fine map (``rfdetr.training.param_groups.NEW_PART_PREFIXES``): the parts
     # that start from random weights when a trained decoder gets a new encoder. None = ``lr``, as before.
     lr_new_parts: float | None = Field(default=None, gt=0)
+    # LR of the encoder blocks tuned with the part branch (ModelConfig.keypoint_part_branch_tune_blocks). None = the
+    # encoder's layer-decayed LR. S2HAND (https://arxiv.org/abs/2611.10416): decoder 2e-5, tuned blocks 2e-6.
+    lr_tune_blocks: float | None = Field(default=None, gt=0)
+    # Block sensitivity probe (rfdetr.training.block_fisher): > 0 = no optimizer step is taken; for the first this
+    # many batches the squared gradients of the loss are summed per encoder block, then every rank writes
+    # ``<output_dir>/block_fisher_rank<r>.json``. Run with keypoint_part_branch_tune_blocks = every block. 0 = off.
+    block_fisher_batches: int = Field(default=0, ge=0)
     batch_size: int | Literal["auto"] = 4
     # Gradient accumulation is an explicit opt-in, not a silent default: max out batch_size for the GPU first
     # and raise this only when memory forces a smaller physical batch. Defaulting to 1 (was 4) drops the

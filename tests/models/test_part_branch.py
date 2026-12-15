@@ -13,6 +13,7 @@ import pytest
 import torch
 from torch import nn
 
+from rfdetr.config import RFDETRKeypointPreviewConfig
 from rfdetr.models.lwdetr import LWDETR
 from rfdetr.models.math import MLP
 from rfdetr.models.part_units import build_part_units
@@ -170,10 +171,13 @@ def _model(
     part_units: bool = False,
     box_output: bool = False,
     freeze: bool = True,
+    tune_blocks: list[int] | None = None,
 ) -> LWDETR:
     """LWDETR around a mocked backbone / transformer with a randomised keypoint head, in eval mode.
 
     ``freeze=False``: the whole model trains with the branch (``keypoint_part_branch_freeze``).
+    ``tune_blocks``: encoder blocks trained with the branch (``keypoint_part_branch_tune_blocks``); the mocked
+    backbone has none.
 
     Examples:
         >>> transformer = MagicMock()
@@ -210,6 +214,7 @@ def _model(
         keypoint_part_anchor_noise=0.0,
         keypoint_part_anchor_box_output=box_output,
         keypoint_part_branch_freeze=freeze,
+        keypoint_part_branch_tune_blocks=tune_blocks,
     ).eval()
     assert model.keypoint_embed is not None
     for layer in model.keypoint_embed.layers:
@@ -937,3 +942,142 @@ class TestPartBranchEma:
         averaged = torch.zeros(4)
         callback._multi_avg_fn([averaged], [torch.ones(4)], 0)
         torch.testing.assert_close(averaged, torch.full((4,), 0.1))
+
+
+def _map_gradients(isolate: bool, output: str, second_projector: bool = False) -> list[torch.Tensor | None]:
+    """Gradient of one transformer output (summed) with respect to the feature maps.
+
+    ``output``: ``"queries"`` (person tokens), ``"original"`` / ``"branch"`` (keypoint tokens) or ``"units"`` (part
+    units). ``isolate`` sets ``Transformer.part_branch_isolate_grad`` (block tuning). ``second_projector``: the
+    keypoint tokens read a second projector's maps (``dual_projector_kp_only``, as the COMET2D model); the result
+    then holds the gradients of the two decoder maps followed by those of the two keypoint maps.
+
+    Examples:
+        >>> [gradient is None for gradient in _map_gradients(isolate=True, output="queries")]
+        [True, True]
+        >>> len(_map_gradients(isolate=True, output="queries", second_projector=True))
+        4
+    """
+    _, branched = _transformer_pair(PART_ANCHORS, part_units=True)
+    _perturb_branch(branched)
+    branched.part_branch_isolate_grad = isolate
+    srcs, masks, pos, refpoints, queries = _inputs()
+    srcs = [src.requires_grad_(True) for src in srcs]
+    cross_srcs = None
+    if second_projector:
+        branched.dual_projector_kp_only = True
+        torch.manual_seed(6)
+        cross_srcs = [torch.randn_like(src).requires_grad_(True) for src in srcs]
+    outputs = branched(
+        srcs, masks, pos, refpoints, queries, cross_attn_srcs=cross_srcs, part_unit_boxes=_unit_boxes()
+    )
+    chosen = {
+        "queries": outputs[0],
+        "original": outputs[4][:, :, :, :NUM_KEYPOINTS],
+        "branch": outputs[4][:, :, :, NUM_KEYPOINTS:],
+        "units": outputs[-2][0],
+    }[output]
+    chosen.sum().backward()
+    return [src.grad for src in srcs + (cross_srcs or [])]
+
+
+class TestTransformerBlockTuning:
+    """Block tuning: only the part branch's outputs send a gradient to the encoder's map."""
+
+    def test_outputs_are_unchanged(self) -> None:
+        """Detaching the map for the frozen decoder changes no value."""
+        _, branched = _transformer_pair(PART_ANCHORS)
+        _perturb_branch(branched)
+        with torch.no_grad():
+            expected = branched(*_inputs(), cross_attn_srcs=None)
+            branched.part_branch_isolate_grad = True
+            actual = branched(*_inputs(), cross_attn_srcs=None)
+        assert len(actual) == len(expected)
+        for index, (want, got) in enumerate(zip(expected, actual)):
+            if want is None:
+                assert got is None
+                continue
+            assert torch.equal(got, want), f"transformer output {index} changed"
+
+    @pytest.mark.parametrize("second_projector", [False, True])
+    @pytest.mark.parametrize("output", ["queries", "original"])
+    def test_frozen_decoder_sends_no_gradient_to_the_maps(self, output: str, second_projector: bool) -> None:
+        """The person tokens and the original keypoint tokens read every map detached."""
+        gradients = _map_gradients(isolate=True, output=output, second_projector=second_projector)
+        assert all(gradient is None for gradient in gradients)
+
+    @pytest.mark.parametrize("output", ["branch", "units"])
+    def test_part_branch_sends_its_gradient_to_the_map(self, output: str) -> None:
+        """The branch's tokens, of people and of part units, read the map with gradient."""
+        gradients = _map_gradients(isolate=True, output=output)
+        assert sum(float(gradient.abs().sum()) for gradient in gradients if gradient is not None) > 0
+
+    @pytest.mark.parametrize("output", ["branch", "units"])
+    def test_part_branch_sends_its_gradient_to_the_second_projectors_map(self, output: str) -> None:
+        """With a second projector the branch reads the keypoint maps (the last two) with gradient."""
+        gradients = _map_gradients(isolate=True, output=output, second_projector=True)
+        assert sum(float(gradient.abs().sum()) for gradient in gradients[2:] if gradient is not None) > 0
+
+    def test_off_by_default(self) -> None:
+        """Without block tuning the person tokens send their gradient to the map as before."""
+        assert not _transformer_pair(PART_ANCHORS)[1].part_branch_isolate_grad
+        gradients = _map_gradients(isolate=False, output="queries")
+        assert sum(float(gradient.abs().sum()) for gradient in gradients if gradient is not None) > 0
+
+
+class TestModelBlockTuning:
+    """``keypoint_part_branch_tune_blocks``: encoder blocks trained with the part branch."""
+
+    def test_missing_block_is_an_error(self) -> None:
+        """A block the encoder does not have (here: a mocked backbone without parameters) is refused."""
+        with pytest.raises(ValueError, match=r"the encoder has no block \[3, 4\]"):
+            _model(BRANCH_KEYPOINTS, _transformer_mock(2 * NUM_KEYPOINTS), PART_ANCHORS, tune_blocks=[4, 3])
+
+    def test_needs_part_anchors(self) -> None:
+        """Block tuning is defined on top of the part-anchor branch."""
+        with pytest.raises(ValueError, match="keypoint_part_branch_tune_blocks needs"):
+            _model(BRANCH_KEYPOINTS, _transformer_mock(2 * NUM_KEYPOINTS), tune_blocks=[3])
+
+    def test_off_by_default(self) -> None:
+        """Without the option nothing but the branch trains and the transformer is left as it was."""
+        transformer = _transformer_mock(2 * NUM_KEYPOINTS)
+        transformer.part_branch_isolate_grad = False
+        model = _model(BRANCH_KEYPOINTS, transformer, PART_ANCHORS)
+        assert model.keypoint_part_branch_tune_blocks == []
+        assert transformer.part_branch_isolate_grad is False
+
+
+WHOLEBODY_PARTS = [[23, 91], [91, 112], [112, 133]]
+
+
+class TestBlockTuningConfig:
+    """Option sets block tuning cannot run with are refused when the config is built."""
+
+    def test_part_anchor_branch_with_tuned_blocks_is_accepted(self) -> None:
+        """Frozen model + part-anchor branch + three tuned blocks is the supported set."""
+        config = RFDETRKeypointPreviewConfig(
+            pretrain_weights=None,
+            keypoint_part_branch=list(range(23, 133)),
+            keypoint_part_anchors=WHOLEBODY_PARTS,
+            keypoint_part_branch_tune_blocks=[3, 4, 5],
+        )
+        assert config.keypoint_part_branch_tune_blocks == [3, 4, 5]
+
+    def test_off_by_default(self) -> None:
+        """Existing configs tune no encoder block."""
+        assert RFDETRKeypointPreviewConfig(pretrain_weights=None).keypoint_part_branch_tune_blocks is None
+
+    def test_needs_the_part_anchor_branch(self) -> None:
+        """Without a part branch there is no loss to tune the blocks with."""
+        with pytest.raises(ValueError, match="keypoint_part_branch_tune_blocks needs keypoint_part_branch"):
+            RFDETRKeypointPreviewConfig(pretrain_weights=None, keypoint_part_branch_tune_blocks=[3, 4, 5])
+
+    def test_repeated_block_is_refused(self) -> None:
+        """Every block is listed once."""
+        with pytest.raises(ValueError, match="distinct block indices"):
+            RFDETRKeypointPreviewConfig(
+                pretrain_weights=None,
+                keypoint_part_branch=list(range(23, 133)),
+                keypoint_part_anchors=WHOLEBODY_PARTS,
+                keypoint_part_branch_tune_blocks=[3, 3, 4],
+            )

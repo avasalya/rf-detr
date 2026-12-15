@@ -20,6 +20,7 @@ import sys
 import warnings
 from contextlib import nullcontext
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, cast
 
 import torch
@@ -44,6 +45,7 @@ from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.models.lwdetr import build_criterion_from_config, build_model_from_config
 from rfdetr.models.matcher import HungarianMatcher
 from rfdetr.models.weights import apply_lora, interpolate_position_embeddings, load_pretrain_weights
+from rfdetr.training.block_fisher import BlockFisher
 from rfdetr.training.backbone_align import backbone_align_loss, build_align_teacher, freeze_all_but_backbone
 from rfdetr.training.feature_distill import BackboneMapCapture, feature_distill_loss, split_batch, teacher_side
 from rfdetr.training.callbacks.coco_eval import _get_ema_inner_module
@@ -641,6 +643,17 @@ class RFDETRModelModule(LightningModule):
                 "Feature distillation: teacher %s at %d px, model at %d px, weight %s",
                 distill_teacher_path, teacher_resolution, model_config.resolution, train_config.distill_weight,
             )
+        # Block sensitivity probe (TrainConfig.block_fisher_batches): no optimizer step; the squared gradients of the
+        # loss are summed per trainable encoder block (rfdetr.training.block_fisher).
+        self._block_fisher: BlockFisher | None = None
+        if train_config.block_fisher_batches > 0:
+            if not self._use_manual_optimization or self._align_teacher is not None:
+                raise ValueError("block_fisher_batches is implemented for keypoint models' normal training step only")
+            self._block_fisher = BlockFisher(self.model)
+            logger.info(
+                "Block sensitivity probe: %d batches, blocks %s, no optimizer step",
+                train_config.block_fisher_batches, sorted(self._block_fisher.traces),
+            )
         if model_config.backbone_lora:
             apply_lora(self.model)
 
@@ -1100,7 +1113,8 @@ class RFDETRModelModule(LightningModule):
             # loss_for_backward is only None in the automatic-optimization branch above,
             # which is mutually exclusive with _use_manual_optimization.
             assert loss_for_backward is not None
-            should_step = self._should_step_optimizer(batch_idx)
+            # Block sensitivity probe: no optimizer step at all, every batch is scored on its own.
+            should_step = self._block_fisher is None and self._should_step_optimizer(batch_idx)
             # LightningOptimizer maps sync_grad=False to DDP's no_sync context. Intermediate
             # microbatches accumulate locally; the closing backward reduces the whole window.
             sync_context = (
@@ -1110,7 +1124,9 @@ class RFDETRModelModule(LightningModule):
             )
             with sync_context:
                 self.manual_backward(loss_for_backward)
-            if should_step:
+            if self._block_fisher is not None:
+                self._block_fisher_batch(optimizer)
+            elif should_step:
                 self._step_optimizer(optimizer)
         if self.train_config.compute_train_metrics:
             with torch.no_grad():
@@ -1136,6 +1152,23 @@ class RFDETRModelModule(LightningModule):
                 "targets": targets,
             }
         return loss.detach() if self._use_manual_optimization else loss
+
+    def _block_fisher_batch(self, optimizer: torch.optim.Optimizer | LightningOptimizer) -> None:
+        """Block sensitivity probe: score the gradients of the backward pass just done, then drop them.
+
+        The first ``TrainConfig.block_fisher_batches`` batches are scored; this rank's file is written with the last
+        of them. No optimizer step is taken, so every batch is scored at the start weights.
+        """
+        probe = self._block_fisher
+        assert probe is not None
+        wanted = self.train_config.block_fisher_batches
+        if probe.batches < wanted:
+            probe.add()
+            if probe.batches == wanted:
+                path = probe.write(Path(self.train_config.output_dir), self.global_rank)
+                logger.info("BLOCK_FISHER: %d batches scored, written to %s", wanted, path)
+        optimizer.zero_grad()
+        self._accumulated_box_normalizer = None
 
     def _feature_distill_loss(self, samples: Any, batch_idx: int, batch_size: int) -> Tensor:
         """Feature loss of this step against the frozen teacher (``TrainConfig.distill_teacher``), logged.

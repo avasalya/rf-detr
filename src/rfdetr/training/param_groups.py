@@ -13,6 +13,7 @@ from typing import Any, cast
 from torch import nn
 
 from rfdetr.models.backbone import Joiner
+from rfdetr.models.lwdetr import encoder_block_index
 from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
@@ -134,6 +135,15 @@ def _build_param_dicts(args: Any, model_without_ddp: nn.Module) -> list[dict[str
     backbone = cast("Any", model_without_ddp.backbone[0])
     backbone_named_param_lr_pairs = backbone.get_named_param_lr_pairs(args, prefix="backbone.0")
     backbone_param_lr_pairs = [param_dict for _, param_dict in backbone_named_param_lr_pairs.items()]
+    lr_tune_blocks = getattr(args, "lr_tune_blocks", None)
+    if lr_tune_blocks is not None:
+        # Block tuning (``keypoint_part_branch_tune_blocks``): the tuned encoder blocks get this LR in place of the
+        # layer-decayed encoder LR. ``None`` (the default) leaves every group as it was.
+        tuned = [name for name in backbone_named_param_lr_pairs if encoder_block_index(name) is not None]
+        if not tuned or not getattr(args, "keypoint_part_branch_tune_blocks", None):
+            raise ValueError("lr_tune_blocks is set, but keypoint_part_branch_tune_blocks trains no encoder block")
+        for name in tuned:
+            backbone_named_param_lr_pairs[name]["lr"] = lr_tune_blocks
 
     decoder_key = "transformer.decoder"
     decoder_params = [p for n, p in model_without_ddp.named_parameters() if decoder_key in n and p.requires_grad]

@@ -479,6 +479,10 @@ class Transformer(nn.Module):
         # Part units: the query a unit's tokens read in place of a person query. Its name starts with ``part_unit``:
         # trained with the part branch, and allowed to be absent from a checkpoint (``load_pretrain_weights``).
         self.part_unit_no_person: nn.Parameter | None = None
+        # Block tuning (LWDETR ``keypoint_part_branch_tune_blocks``): True = the frozen decoder and the first stage
+        # read the projectors' maps detached and only the part branch reads them with gradient, so the part branch's
+        # loss is the only one that reaches the encoder. Values are unchanged.
+        self.part_branch_isolate_grad = False
         if keypoint_part_anchor_units:
             self.part_unit_no_person = nn.Parameter(torch.empty(d_model).normal_(std=0.02))
         # Part fine map (needs part anchors): the part branch reads a stride-8 or stride-4 map built beside the
@@ -1048,6 +1052,16 @@ class Transformer(nn.Module):
             # The dual-projector path uses the same MultiScaleProjector layout as memory above.
             cross_attn_memory = ca_flatten[0].contiguous() if len(ca_flatten) == 1 else torch.cat(ca_flatten, 1)
 
+        # Block tuning: the first stage and the frozen decoder read the maps detached; the part branch gets the same
+        # maps with gradient (``part_grad_memory``), so its loss is the only one that reaches the encoder.
+        grad_maps: tuple[Tensor, Tensor | None] | None = None
+        if self.part_branch_isolate_grad:
+            if self.part_fine_map is not None or self.kp_fine_map is not None:
+                raise ValueError("block tuning needs the part branch to read the projectors' maps, not a fine map")
+            grad_maps = (memory, cross_attn_memory)
+            memory = memory.detach()
+            cross_attn_memory = cross_attn_memory.detach() if cross_attn_memory is not None else None
+
         cls_ts = None
         if self.two_stage:
             assert self.enc_out_class_embed is not None
@@ -1242,6 +1256,13 @@ class Transformer(nn.Module):
             else:
                 decoder_memory = cross_attn_memory if cross_attn_memory is not None else memory
                 kp_cross_attn_memory = None
+            # The same routing for the maps with gradient (block tuning).
+            part_grad_memory: tuple[Tensor, Tensor | None] | None = None
+            if grad_maps is not None:
+                if self.dual_projector_kp_only and grad_maps[1] is not None:
+                    part_grad_memory = grad_maps
+                else:
+                    part_grad_memory = (grad_maps[1] if grad_maps[1] is not None else grad_maps[0], None)
 
             # Part units: the "no person" query and the branch's initial tokens for it ([K, C]).
             run_part_units = part_unit_boxes is not None and self.part_unit_no_person is not None
@@ -1278,6 +1299,7 @@ class Transformer(nn.Module):
                 part_unit_queries=part_unit_queries,
                 part_memory=part_memory,
                 kp_memory=kp_memory,
+                part_grad_memory=part_grad_memory,
                 pose_step=(
                     (lambda layer_id, output: self._pose_step(pose_state, layer_id, output))
                     if pose_state is not None
@@ -1726,6 +1748,7 @@ class TransformerDecoder(nn.Module):
         part_unit_queries: tuple[Tensor, Tensor] | None = None,
         part_memory: PartMemory | None = None,
         kp_memory: PartMemory | None = None,
+        part_grad_memory: tuple[Tensor, Tensor | None] | None = None,
     ) -> Tensor | tuple[Any, ...]:
         assert refpoints_unsigmoid is not None
         if pose_step is not None and self.enable_keypoint_processing:
@@ -1899,8 +1922,11 @@ class TransformerDecoder(nn.Module):
                 intermediate.append(self.norm(output))
 
         # What the part branch reads: the frozen model's map, or its own fine map (``keypoint_part_fine_stride``).
+        # Block tuning: ``memory`` and ``kp_cross_attn_memory`` came detached; ``part_grad_memory`` holds the same two
+        # maps with gradient.
+        part_maps = (memory, kp_cross_attn_memory) if part_grad_memory is None else part_grad_memory
         part_read: tuple[Any, ...] = (
-            valid_ratios, memory, kp_cross_attn_memory, spatial_shapes, spatial_shapes_hw, level_start_index,
+            valid_ratios, part_maps[0], part_maps[1], spatial_shapes, spatial_shapes_hw, level_start_index,
             memory_key_padding_mask,
         )
         if part_memory is not None:

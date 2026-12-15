@@ -18,7 +18,7 @@ from rfdetr._namespace import _namespace_from_configs
 from rfdetr.config import RFDETRNanoConfig, TrainConfig
 from rfdetr.models import build_model
 from rfdetr.models.backbone.dinov2_with_windowed_attn import WindowedDinov2WithRegistersBackbone
-from rfdetr.models.lwdetr import LWDETR
+from rfdetr.models.lwdetr import LWDETR, encoder_block_index
 from rfdetr.training.module_model import RFDETRModelModule
 from rfdetr.training.param_groups import (
     NEW_PART_PREFIXES,
@@ -153,6 +153,49 @@ class TestGetParamDict:
                 assert {**group, "lr": args.lr} == dict(before[parameter_id])
             else:
                 assert group == dict(before[parameter_id])
+
+    def test_tune_blocks_train_only_those_encoder_blocks(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """`keypoint_part_branch_tune_blocks` leaves exactly those encoder blocks trainable (no part branch here)."""
+        model, _ = nano_model_and_args
+        model.keypoint_part_branch_tune_blocks = [1, 2]
+
+        model.freeze_all_but_part_branch()
+
+        trainable = [name for name, parameter in model.named_parameters() if parameter.requires_grad]
+        assert trainable
+        assert {encoder_block_index(name) for name in trainable} == {1, 2}
+
+    def test_tune_block_outside_the_encoder_is_refused(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """A block index the encoder does not have is an error, not a silent no-op."""
+        model, _ = nano_model_and_args
+        model.keypoint_part_branch_tune_blocks = [1, 99]
+
+        with pytest.raises(ValueError, match=r"the encoder has no block \[99\]"):
+            model.freeze_all_but_part_branch()
+
+    def test_lr_tune_blocks_is_the_lr_of_the_tuned_blocks(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """`lr_tune_blocks` replaces the layer-decayed encoder LR of the tuned blocks."""
+        model, args = nano_model_and_args
+        model.keypoint_part_branch_tune_blocks = [1, 2]
+        model.freeze_all_but_part_branch()
+        args.keypoint_part_branch_tune_blocks = [1, 2]
+        decayed = {group["lr"] for group in get_param_dict(args, model)}
+        args.lr_tune_blocks = 2e-6
+
+        groups = get_param_dict(args, model)
+
+        assert decayed != {2e-6}
+        assert {group["lr"] for group in groups} == {2e-6}
+        grouped = [id(parameter) for group in groups for parameter in group["params"]]
+        assert sorted(grouped) == sorted(id(p) for p in model.parameters() if p.requires_grad)
+
+    def test_lr_tune_blocks_without_tuned_blocks_is_refused(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """`lr_tune_blocks` on a model that tunes no block is an error."""
+        model, args = nano_model_and_args
+        args.lr_tune_blocks = 2e-6
+
+        with pytest.raises(ValueError, match="keypoint_part_branch_tune_blocks trains no encoder block"):
+            get_param_dict(args, model)
 
     def test_lr_new_parts_off_by_default(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
         """The default (`None`) builds the same groups as a namespace without the option."""

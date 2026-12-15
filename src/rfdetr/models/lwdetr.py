@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -121,6 +122,29 @@ def _reset_keypoint_gaussian_output_rows(module: nn.Module) -> None:
             final_layer.bias[4:7].zero_()
 
 
+_ENCODER_BLOCK = re.compile(r"\.layer\.(\d+)\.")
+
+
+def encoder_block_index(name: str) -> int | None:
+    """Zero-based encoder (ViT) block a model parameter belongs to, ``None`` for every other parameter.
+
+    Args:
+        name: Parameter name from ``LWDETR.named_parameters()``.
+
+    Examples:
+        >>> encoder_block_index("backbone.0.encoder.encoder.encoder.layer.7.attention.attention.query.weight")
+        7
+        >>> encoder_block_index("backbone.0.encoder.encoder.embeddings.cls_token") is None
+        True
+        >>> encoder_block_index("transformer.decoder.layers.2.linear1.weight") is None
+        True
+    """
+    if not name.startswith("backbone.0.encoder."):
+        return None
+    match = _ENCODER_BLOCK.search(name)
+    return int(match.group(1)) if match else None
+
+
 class LWDETR(nn.Module):
     """This is the Group DETR v3 module that performs object detection."""
 
@@ -147,6 +171,7 @@ class LWDETR(nn.Module):
         keypoint_part_fine_stride: int = 0,
         keypoint_fine_stride: int = 0,
         keypoint_part_branch_freeze: bool = True,
+        keypoint_part_branch_tune_blocks: list[int] | None = None,
     ) -> None:
         """Initializes the model.
 
@@ -295,6 +320,16 @@ class LWDETR(nn.Module):
                 "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False: the keypoint "
                 "fine map is trained with the whole model"
             )
+        # Block tuning (S2HAND, https://arxiv.org/abs/2611.10416): these encoder blocks train in place with the part
+        # branch. Only the branch's loss reaches them: the transformer hands the map to the frozen decoder detached.
+        self.keypoint_part_branch_tune_blocks = sorted(int(index) for index in keypoint_part_branch_tune_blocks or [])
+        if self.keypoint_part_branch_tune_blocks:
+            if not (self.keypoint_part_branch and self.keypoint_part_anchors and self.keypoint_part_branch_freeze):
+                raise ValueError(
+                    "keypoint_part_branch_tune_blocks needs keypoint_part_branch, keypoint_part_anchors and "
+                    "keypoint_part_branch_freeze=True"
+                )
+            self.transformer.part_branch_isolate_grad = True
         if self.keypoint_decoder == "detrpose" and self.keypoint_embed is not None:
             # Share the keypoint head with the decoder for per-layer reference refinement. ``object.__setattr__``
             # keeps it out of the decoder's ``_modules`` so no duplicate state-dict keys are created.
@@ -419,9 +454,27 @@ class LWDETR(nn.Module):
         }
 
     def freeze_all_but_part_branch(self) -> None:
-        """Only the part branch trains: every other parameter stops requiring gradient."""
+        """Only the part branch trains: every other parameter stops requiring gradient.
+
+        With ``keypoint_part_branch_tune_blocks`` the parameters of those encoder blocks train too.
+
+        Raises:
+            ValueError: If a block of ``keypoint_part_branch_tune_blocks`` has no parameter in the encoder.
+        """
+        tuned = set(self.keypoint_part_branch_tune_blocks)
+        found: set[int] = set()
         for name, parameter in self.named_parameters():
-            parameter.requires_grad_(self.is_part_branch_parameter(name))
+            block = encoder_block_index(name)
+            if block is not None and block in tuned:
+                found.add(block)
+                parameter.requires_grad_(True)
+            else:
+                parameter.requires_grad_(self.is_part_branch_parameter(name))
+        if found != tuned:
+            raise ValueError(
+                f"keypoint_part_branch_tune_blocks: the encoder has no block {sorted(tuned - found)} "
+                "(parameters named backbone.0.encoder.<...>.layer.<index>.<...>)"
+            )
 
     def _keypoint_head_delta(self, keypoint_hs: Tensor) -> tuple[Tensor, Tensor | None]:
         """Raw keypoint head output ``[..., K, 8]``; with a part branch, its keypoints routed in.
@@ -1479,6 +1532,7 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         keypoint_part_fine_stride=getattr(args, "keypoint_part_fine_stride", 0),
         keypoint_fine_stride=getattr(args, "keypoint_fine_stride", 0),
         keypoint_part_branch_freeze=getattr(args, "keypoint_part_branch_freeze", True),
+        keypoint_part_branch_tune_blocks=getattr(args, "keypoint_part_branch_tune_blocks", None),
     )
     return model
 
