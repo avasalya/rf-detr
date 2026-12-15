@@ -250,6 +250,33 @@ def test_keypoint_training_resets_gaussian_parameters_after_pretrained_load(tmp_
     assert events == ["load", "reset"]
 
 
+def test_keep_keypoint_precision_skips_the_reset_after_pretrained_load(tmp_path) -> None:
+    """With keep_keypoint_precision the loaded Gaussian precision rows stay as trained."""
+    mc = _base_model_config(
+        pretrain_weights="/fake/keypoint.pth",
+        use_grouppose_keypoints=True,
+        num_keypoints_per_class=[17],
+    )
+    tc = _base_train_config(tmp_path, keep_keypoint_precision=True)
+    fake_model = _fake_model()
+    fake_model.reset_keypoint_gaussian_parameters = MagicMock()
+
+    with (
+        patch("rfdetr.training.module_model.build_model_from_config", return_value=fake_model),
+        patch("rfdetr.training.module_model.load_pretrain_weights") as mock_load_pretrain_weights,
+        patch(
+            "rfdetr.training.module_model.build_criterion_from_config",
+            return_value=(_fake_criterion(), _fake_postprocess()),
+        ),
+    ):
+        from rfdetr.training.module_model import RFDETRModelModule
+
+        RFDETRModelModule(mc, tc)
+
+    mock_load_pretrain_weights.assert_called_once_with(fake_model, mc)
+    fake_model.reset_keypoint_gaussian_parameters.assert_not_called()
+
+
 def _make_batch(batch_size=2, channels=3, h=16, w=16):
     """Build a (NestedTensor, targets) tuple for testing.
 

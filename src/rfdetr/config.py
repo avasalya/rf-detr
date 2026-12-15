@@ -1543,6 +1543,11 @@ class TrainConfig(BaseConfig):
     distill_teacher: str | None = None
     distill_teacher_resolution: int | None = Field(default=None, gt=0)
     distill_weight: float = Field(default=10.0, gt=0)
+    # Start from ``pretrain_weights`` with the checkpoint's keypoint precision outputs as trained. False (default):
+    # they are reset to unit values, which suits a new dataset or keypoint schema. True: for a run that continues a
+    # trained model on the same data (e.g. feature distillation), so its person scores and uncertainty loss start
+    # where the checkpoint left them.
+    keep_keypoint_precision: bool = False
     early_stopping: bool = False
     early_stopping_patience: int = 10
     early_stopping_min_delta: float = 0.001

@@ -587,7 +587,9 @@ class RFDETRModelModule(LightningModule):
                 and bool(part_branch)
                 and bool(getattr(model_config, "keypoint_part_branch_freeze", True))
             )
-            if model_config.use_grouppose_keypoints and not frozen_part_branch:
+            if train_config.keep_keypoint_precision and model_config.use_grouppose_keypoints:
+                logger.info("Keypoint Gaussian precision outputs kept as loaded (keep_keypoint_precision=True).")
+            elif model_config.use_grouppose_keypoints and not frozen_part_branch:
                 # Older model shims may omit the keypoint reset hook; call it only when implemented.
                 reset_keypoint_gaussian_parameters = getattr(self.model, "reset_keypoint_gaussian_parameters", None)
                 if callable(reset_keypoint_gaussian_parameters):
