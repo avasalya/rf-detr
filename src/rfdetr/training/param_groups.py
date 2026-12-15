@@ -18,6 +18,12 @@ from rfdetr.utilities.logger import get_logger
 logger = get_logger()
 
 
+# Parameter-name prefixes of the parts with their own LR when ``lr_new_parts`` is set: the projectors (also the
+# cross-attention one) and the keypoint fine map. They start from random weights when a checkpoint's encoder is
+# replaced (``rfdetr.models.weights.drop_foreign_backbone``).
+NEW_PART_PREFIXES = ("backbone.0.projector.", "backbone.0.cross_attn_projector.", "transformer.kp_fine_map.")
+
+
 def get_vit_lr_decay_rate(name: str, lr_decay_rate: float = 1.0, num_layers: int = 12) -> float:
     """Calculate lr decay rate for different ViT blocks.
 
@@ -140,6 +146,20 @@ def _build_param_dicts(args: Any, model_without_ddp: nn.Module) -> list[dict[str
         if (n not in backbone_named_param_lr_pairs and decoder_key not in n and p.requires_grad)
     ]
     other_param_dicts = [{"params": param, "lr": args.lr} for param in other_params]
+    lr_new_parts = getattr(args, "lr_new_parts", None)
+    if lr_new_parts is not None:
+        # Own LR for the parts that started from random weights next to trained ones: the projectors and the
+        # keypoint fine map. ``None`` (the default) leaves every group as it was.
+        new_part_ids = {
+            id(p)
+            for n, p in model_without_ddp.named_parameters()
+            if n.startswith(NEW_PART_PREFIXES) and p.requires_grad
+        }
+        if not new_part_ids:
+            raise ValueError(f"lr_new_parts is set, but the model has no parameter under {NEW_PART_PREFIXES}")
+        for group in other_param_dicts:
+            if id(group["params"]) in new_part_ids:
+                group["lr"] = lr_new_parts
 
     if not getattr(args, "weight_decay_norm_bias", True):
         # No weight decay on the norms and biases outside the encoder (the encoder's groups already have none).

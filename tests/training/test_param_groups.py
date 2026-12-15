@@ -21,6 +21,7 @@ from rfdetr.models.backbone.dinov2_with_windowed_attn import WindowedDinov2WithR
 from rfdetr.models.lwdetr import LWDETR
 from rfdetr.training.module_model import RFDETRModelModule
 from rfdetr.training.param_groups import (
+    NEW_PART_PREFIXES,
     _build_param_dicts,
     get_param_dict,
     regroup_unmerged_optimizer_state,
@@ -134,6 +135,33 @@ class TestGetParamDict:
         grouped = [id(p) for group in get_param_dict(args, model) for p in group["params"]]
 
         assert sorted(grouped) == sorted(id(p) for p in model.parameters() if p.requires_grad)
+
+    def test_lr_new_parts_changes_only_the_new_parts(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """`lr_new_parts` gives the projector its own LR; every other parameter keeps LR and weight decay."""
+        model, args = nano_model_and_args
+        before = {id(p): hyperparameters(g) for g in get_param_dict(args, model) for p in g["params"]}
+        args.lr_new_parts = 10 * args.lr
+
+        after = {id(p): dict(hyperparameters(g)) for g in get_param_dict(args, model) for p in g["params"]}
+
+        new_ids = {id(p) for n, p in model.named_parameters() if n.startswith(NEW_PART_PREFIXES) and p.requires_grad}
+        assert new_ids
+        assert after.keys() == before.keys()
+        for parameter_id, group in after.items():
+            if parameter_id in new_ids:
+                assert group["lr"] == 10 * args.lr
+                assert {**group, "lr": args.lr} == dict(before[parameter_id])
+            else:
+                assert group == dict(before[parameter_id])
+
+    def test_lr_new_parts_off_by_default(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """The default (`None`) builds the same groups as a namespace without the option."""
+        model, args = nano_model_and_args
+        assert args.lr_new_parts is None
+        with_option = [hyperparameters(g) for g in get_param_dict(args, model)]
+        del args.lr_new_parts
+
+        assert [hyperparameters(g) for g in get_param_dict(args, model)] == with_option
 
     def test_one_group_per_distinct_hyperparameter_combination(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
         """Groups correspond to distinct hyperparameter combinations, not to parameters."""

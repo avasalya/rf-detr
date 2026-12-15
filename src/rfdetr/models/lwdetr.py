@@ -1383,19 +1383,16 @@ class LWDETR(nn.Module):
                 module.p = drop_rate
 
 
-def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
-    # the `num_classes` naming here is somewhat misleading.
-    # it indeed corresponds to `max_obj_id + 1`, where max_obj_id
-    # is the maximum id for a class in your dataset. For example,
-    # COCO has a max_obj_id of 90, so we pass `num_classes` to be 91.
-    # As another example, for a dataset that has a single class with id 1,
-    # you should pass `num_classes` to be 2 (max_obj_id + 1).
-    # For more details on this, check the following discussion
-    # https://github.com/facebookresearch/detr/issues/108#issuecomment-650269223
-    num_classes = args.num_classes + 1
-    torch.device(args.device)
+def build_backbone_from_args(args: "BuilderArgs") -> Joiner:
+    """Build the backbone (encoder, projectors and position encoding) a namespace describes.
 
-    backbone = build_backbone(
+    Args:
+        args: Builder namespace (see :func:`build_model`).
+
+    Returns:
+        The backbone :class:`~rfdetr.models.backbone.Joiner`.
+    """
+    return build_backbone(
         encoder=args.encoder,
         vit_encoder_num_layers=args.vit_encoder_num_layers,
         pretrained_encoder=args.pretrained_encoder,
@@ -1426,6 +1423,21 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         cross_attn_projector_scale=getattr(args, "cross_attn_projector_scale", None),
         load_encoder_weights=getattr(args, "load_encoder_weights", False),
     )
+
+
+def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
+    # the `num_classes` naming here is somewhat misleading.
+    # it indeed corresponds to `max_obj_id + 1`, where max_obj_id
+    # is the maximum id for a class in your dataset. For example,
+    # COCO has a max_obj_id of 90, so we pass `num_classes` to be 91.
+    # As another example, for a dataset that has a single class with id 1,
+    # you should pass `num_classes` to be 2 (max_obj_id + 1).
+    # For more details on this, check the following discussion
+    # https://github.com/facebookresearch/detr/issues/108#issuecomment-650269223
+    num_classes = args.num_classes + 1
+    torch.device(args.device)
+
+    backbone = build_backbone_from_args(args)
     if args.encoder_only:
         return backbone[0].encoder, None, None
     if args.backbone_only:

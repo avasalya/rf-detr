@@ -294,7 +294,12 @@ class RFDETRDataModule(LightningDataModule):
                     "Set pad_targets_to=None or augmentation_backend='cpu'/'albumentations'."
                 )
             if self._dataset_train is None:
-                self._dataset_train = build_dataset("train", ns, resolution)
+                # Feature distillation: the training images are built at the teacher's resolution; the training
+                # step resizes each batch down for the model (rfdetr.training.feature_distill).
+                train_resolution = resolution
+                if getattr(self.train_config, "distill_teacher", None):
+                    train_resolution = self.train_config.distill_teacher_resolution or resolution
+                self._dataset_train = build_dataset("train", ns, train_resolution)
             if self._dataset_val is None:
                 self._dataset_val = build_dataset("val", ns, resolution)
             # Build Kornia pipeline (once); use _kornia_setup_done so fallback paths

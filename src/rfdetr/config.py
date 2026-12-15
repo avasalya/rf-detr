@@ -1368,6 +1368,9 @@ class TrainConfig(BaseConfig):
 
     lr: float = 1e-4
     lr_encoder: float = 1.5e-4
+    # LR of the projectors and the keypoint fine map (``rfdetr.training.param_groups.NEW_PART_PREFIXES``): the parts
+    # that start from random weights when a trained decoder gets a new encoder. None = ``lr``, as before.
+    lr_new_parts: float | None = Field(default=None, gt=0)
     batch_size: int | Literal["auto"] = 4
     # Gradient accumulation is an explicit opt-in, not a silent default: max out batch_size for the GPU first
     # and raise this only when memory forces a smaller physical batch. Defaulting to 1 (was 4) drops the
@@ -1523,6 +1526,23 @@ class TrainConfig(BaseConfig):
     # resized straight to ``ModelConfig.resolution`` (the horizontal flip stays), after ``no_aug_epoch`` of the
     # released configs of "Real-Time Object Detection Meets DINOv3" (https://arxiv.org/abs/2509.20787). 0 = off.
     no_aug_epochs: int = Field(default=0, ge=0)
+    # Backbone alignment (``rfdetr.training.backbone_align``): path of a checkpoint whose backbone is the frozen
+    # teacher. The model's encoder and projectors then train only to reproduce the teacher's backbone maps (L2, after
+    # "FitNets: Hints for Thin Deep Nets", https://arxiv.org/abs/1412.6550); everything else is frozen and no label is
+    # used. ``backbone_align_teacher_config`` lists the model settings in which the teacher's backbone differs from the
+    # model's (``encoder``, ``patch_size``, ``num_windows``, ``positional_encoding_size``). None = off.
+    backbone_align_teacher: str | None = None
+    backbone_align_teacher_config: dict[str, Any] = Field(default_factory=dict)
+    # Feature distillation (``rfdetr.training.feature_distill``): path of a checkpoint of the same architecture whose
+    # backbone is a frozen teacher. The model trains as usual plus ``distill_weight`` x the feature loss of "PKD:
+    # General Distillation Framework for Object Detectors via Pearson Correlation Coefficient"
+    # (https://arxiv.org/abs/2207.02039; 10 = its weight with a one-stage teacher, 6 with a two-stage teacher). The
+    # training images are built at ``distill_teacher_resolution``: the teacher reads them at that scale, the model
+    # resized down to ``ModelConfig.resolution`` ("Multi-Scale Aligned Distillation for Low-Resolution Detection",
+    # https://arxiv.org/abs/2109.06875). None = off.
+    distill_teacher: str | None = None
+    distill_teacher_resolution: int | None = Field(default=None, gt=0)
+    distill_weight: float = Field(default=10.0, gt=0)
     early_stopping: bool = False
     early_stopping_patience: int = 10
     early_stopping_min_delta: float = 0.001

@@ -44,6 +44,8 @@ from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.models.lwdetr import build_criterion_from_config, build_model_from_config
 from rfdetr.models.matcher import HungarianMatcher
 from rfdetr.models.weights import apply_lora, interpolate_position_embeddings, load_pretrain_weights
+from rfdetr.training.backbone_align import backbone_align_loss, build_align_teacher, freeze_all_but_backbone
+from rfdetr.training.feature_distill import BackboneMapCapture, feature_distill_loss, split_batch, teacher_side
 from rfdetr.training.callbacks.coco_eval import _get_ema_inner_module
 from rfdetr.training.cuda_graph_step import CudaGraphTrainingRunner
 from rfdetr.training.fused_adamw_ema import LIBDEVICE_FUNCTIONS, UNSUPPORTED_ADAMW_OPTIONS, FusedAdamWEMA
@@ -593,6 +595,50 @@ class RFDETRModelModule(LightningModule):
                     logger.info(
                         "Reset keypoint Gaussian precision outputs to unit values after pretrained weight load."
                     )
+        # Backbone alignment (TrainConfig.backbone_align_teacher): the encoder and the projectors learn the feature
+        # maps of a frozen teacher backbone; everything outside the backbone is frozen and training_step runs only
+        # the two backbones. The teacher sits in a tuple so it is no submodule: it is not saved in checkpoints, not
+        # averaged by the EMA, not switched to train mode and not seen by the optimizer.
+        self._align_teacher: tuple[Any] | None = None
+        align_teacher_path = getattr(train_config, "backbone_align_teacher", None)
+        if isinstance(align_teacher_path, str):
+            teacher = build_align_teacher(
+                _namespace_from_configs(model_config, train_config),
+                align_teacher_path,
+                dict(train_config.backbone_align_teacher_config),
+            )
+            trainable = freeze_all_but_backbone(self.model)
+            self._align_teacher = (teacher,)
+            logger.info(
+                "Backbone alignment: %d backbone tensors train against the teacher's maps; the rest is frozen",
+                trainable,
+            )
+        # Feature distillation (TrainConfig.distill_teacher): the normal training plus a feature loss against the
+        # backbone maps of a frozen teacher that reads each batch at a higher resolution. Tuple: no submodule, as above.
+        self._distill_teacher: tuple[Any] | None = None
+        self._distill_capture: BackboneMapCapture | None = None
+        self._distill_teacher_samples: Any = None
+        distill_teacher_path = getattr(train_config, "distill_teacher", None)
+        if isinstance(distill_teacher_path, str):
+            teacher_resolution = train_config.distill_teacher_resolution
+            if self._align_teacher is not None:
+                raise ValueError("distill_teacher and backbone_align_teacher cannot be combined")
+            if not self._use_manual_optimization:
+                raise ValueError("distill_teacher is implemented for keypoint models (manual optimization) only")
+            if teacher_resolution is None or teacher_resolution < model_config.resolution:
+                raise ValueError(
+                    f"distill_teacher needs distill_teacher_resolution >= the model resolution "
+                    f"({model_config.resolution}), got {teacher_resolution}"
+                )
+            teacher = build_align_teacher(
+                _namespace_from_configs(model_config, train_config), distill_teacher_path, {}
+            )
+            self._distill_teacher = (teacher,)
+            self._distill_capture = BackboneMapCapture(self.model)
+            logger.info(
+                "Feature distillation: teacher %s at %d px, model at %d px, weight %s",
+                distill_teacher_path, teacher_resolution, model_config.resolution, train_config.distill_weight,
+            )
         if model_config.backbone_lora:
             apply_lora(self.model)
 
@@ -913,6 +959,7 @@ class RFDETRModelModule(LightningModule):
                     getattr(self.trainer, "num_training_batches", "?"), len(batch[1]))
         mc = self.model_config
 
+        scale: int | None = None
         if tc.multi_scale is MultiScale.PER_BATCH and not self.no_aug_active:
             samples, _ = batch
             scales = compute_multi_scale_scales(mc.resolution, tc.expanded_scales, mc.patch_size, mc.num_windows)
@@ -920,6 +967,17 @@ class RFDETRModelModule(LightningModule):
             # Use a step-local generator so the scale choice is deterministic and DDP-consistent
             # without reseeding the process-global RNG on every batch.
             scale = random.Random(step).choice(scales)
+        if self._distill_teacher is not None:
+            # The batch was built at the teacher's resolution: the teacher keeps it at that scale, the model gets it
+            # resized down (to this step's multi-scale size when multi-scale is on).
+            samples, _ = batch
+            student_side = scale if scale is not None else mc.resolution
+            assert tc.distill_teacher_resolution is not None
+            block = mc.patch_size * mc.num_windows
+            self._distill_teacher_samples = split_batch(
+                samples, student_side, teacher_side(student_side, mc.resolution, tc.distill_teacher_resolution, block)
+            )
+        elif scale is not None:
             with torch.no_grad():
                 samples.tensors = F.interpolate(samples.tensors, size=scale, mode="bilinear", align_corners=False)
                 samples.mask = (
@@ -973,6 +1031,8 @@ class RFDETRModelModule(LightningModule):
         logger.info("TRAIN_FORWARD_START: epoch=%s batch=%d samples=%s",
                     self.current_epoch, batch_idx + 1, tuple(samples.tensors.shape))
         batch_size = len(targets)
+        if self._align_teacher is not None:
+            return self._backbone_align_step(samples, batch_idx, batch_size)
         if self._inductor_cudagraphs:
             # Lightning holds the logged loss tensors past this step. Marking the step lets cudagraph
             # trees reuse the previous step's output memory instead of raising "accessing tensor
@@ -986,6 +1046,12 @@ class RFDETRModelModule(LightningModule):
         logger.info("TRAIN_FORWARD_DONE: epoch=%s batch=%d", self.current_epoch, batch_idx + 1)
         if self._use_manual_optimization:
             loss_dict, raw_loss, normalizer = self._compute_train_losses(outputs, targets)
+            if self._distill_teacher is not None:
+                # The training loss is (sum of numerators) / (sum of box counts) over the accumulation window; the
+                # feature loss is a mean already, so it enters as loss x this batch's box count and comes out of
+                # that division as the box-count-weighted mean of the window's feature losses, times the weight.
+                distill_loss = self._feature_distill_loss(samples, batch_idx, batch_size)
+                raw_loss = raw_loss + self.train_config.distill_weight * distill_loss * normalizer.detach()
             loss_for_backward = self._scale_loss_for_accumulation(raw_loss, normalizer)
         else:
             loss_dict = self.criterion(outputs, targets)
@@ -1068,6 +1134,90 @@ class RFDETRModelModule(LightningModule):
                 "targets": targets,
             }
         return loss.detach() if self._use_manual_optimization else loss
+
+    def _feature_distill_loss(self, samples: Any, batch_idx: int, batch_size: int) -> Tensor:
+        """Feature loss of this step against the frozen teacher (``TrainConfig.distill_teacher``), logged.
+
+        Args:
+            samples: The model's batch of this step (its device is the teacher's).
+            batch_idx: Batch index within the epoch.
+            batch_size: Number of images in the batch.
+
+        Returns:
+            The unweighted feature loss (with gradient to the model's backbone).
+        """
+        assert self._distill_teacher is not None and self._distill_capture is not None
+        teacher = self._distill_teacher[0]
+        teacher_samples = self._distill_teacher_samples
+        self._distill_teacher_samples = None
+        if teacher_samples is None:
+            raise RuntimeError("feature distillation: no teacher batch of this step (on_train_batch_start)")
+        if next(teacher.parameters()).device != samples.tensors.device:
+            teacher.to(samples.tensors.device)
+        loss = feature_distill_loss(self._distill_capture.take(), teacher, teacher_samples)
+        if batch_idx % 100 == 0:
+            logger.info("TRAIN_DISTILL: epoch=%s batch=%d feature_loss=%.6f teacher=%s model=%s",
+                        self.current_epoch, batch_idx + 1, float(loss.detach().cpu()),
+                        tuple(teacher_samples.tensors.shape[-2:]), tuple(samples.tensors.shape[-2:]))
+        self.log(
+            "train/distill_feature_loss",
+            loss.detach(),
+            on_step=bool(self.train_config.train_log_on_step),
+            on_epoch=True,
+            sync_dist=bool(self.train_config.train_log_sync_dist),
+            batch_size=batch_size,
+        )
+        return loss
+
+    def _backbone_align_step(self, samples: Any, batch_idx: int, batch_size: int) -> Tensor:
+        """One backbone-alignment step: L2 loss between the student's and the frozen teacher's backbone maps.
+
+        Replaces the detection step when ``TrainConfig.backbone_align_teacher`` is set (see
+        :mod:`rfdetr.training.backbone_align`): no decoder runs and no label is used. Optimizer stepping, gradient
+        accumulation, clipping, the LR schedule and the EMA work as in the detection step.
+
+        Args:
+            samples: The batch of images.
+            batch_idx: Batch index within the epoch.
+            batch_size: Number of images in the batch.
+
+        Returns:
+            The detached loss.
+        """
+        assert self._align_teacher is not None
+        teacher = self._align_teacher[0]
+        if next(teacher.parameters()).device != samples.tensors.device:
+            teacher.to(samples.tensors.device)
+        loss = backbone_align_loss(self.model, teacher, samples)
+        logger.info("TRAIN_LOSS_DONE: epoch=%s batch=%d loss=%.6f",
+                    self.current_epoch, batch_idx + 1, float(loss.detach().cpu()))
+        train_log_on_step = bool(self.train_config.train_log_on_step)
+        self.log(
+            "train/loss",
+            loss,
+            prog_bar=True,
+            on_step=train_log_on_step,
+            on_epoch=True,
+            sync_dist=bool(self.train_config.train_log_sync_dist),
+            batch_size=batch_size,
+        )
+        if not self._use_manual_optimization:
+            return loss
+        optimizer = self.optimizers()
+        if isinstance(optimizer, list):
+            optimizer = optimizer[0]
+        should_step = self._should_step_optimizer(batch_idx)
+        sync_context = (
+            optimizer.toggle_model(sync_grad=should_step)
+            if isinstance(optimizer, LightningOptimizer)
+            else nullcontext()
+        )
+        with sync_context:
+            # A mean over each microbatch: dividing by the window length gives the mean over the window.
+            self.manual_backward(loss / max(1, int(self.train_config.grad_accum_steps)))
+        if should_step:
+            self._step_optimizer(optimizer)
+        return loss.detach()
 
     def _aux_aggregate_map(self, loss_dict: dict[str, Tensor], weight_dict: dict[str, float]) -> dict[str, str | None]:
         """Return the memoized ``loss_name -> aggregate train/ key`` map for the current loss_dict keys.
