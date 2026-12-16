@@ -225,6 +225,97 @@ def drop_foreign_backbone(checkpoint_state: dict[str, Any], model_state: dict[st
     return True
 
 
+# Part-region start from a part-anchor model with box output: (prefix in that checkpoint, prefix in this model).
+PART_REGION_INIT_MAP = (
+    ("part_keypoint_embed.", "part_region_embed."),
+    ("transformer.decoder.part_anchor_pos_head.", "transformer.decoder.part_region_pos_head."),
+    ("transformer.part_unit_no_person", "transformer.part_unit_no_person"),
+    ("transformer.kp_fine_map.stem.", "transformer.kp_fine_map.stem."),
+)
+
+
+def transplant_part_region_weights(nn_model: torch.nn.Module, source_state: dict[str, Tensor]) -> list[str]:
+    """Copy the part-region pieces of ``nn_model`` from the state of a part-anchor model with box output (in place).
+
+    Copied (``PART_REGION_INIT_MAP``): the in-box head, the part-box positional query, the "no person" token and the
+    keypoint fine map's image convolutions, each only where ``nn_model`` has it. The fine map's fusion is not copied:
+    it was trained on the other model's keypoint map. The in-box head's x, y mean the same in both models (part box
+    centre + output * part box size); its other outputs are absolute there and an addition to the keypoint head's
+    here, so the rows 2-7 of its last layer are set to zero: those values start as the keypoint head's.
+
+    Args:
+        nn_model: A model with ``keypoint_part_regions``.
+        source_state: State dict of the part-anchor model.
+
+    Returns:
+        The keys of ``nn_model`` that were written.
+
+    Raises:
+        ValueError: If ``nn_model`` has no part-region head, or a tensor is missing from ``source_state`` or has
+            another shape there.
+
+    Examples:
+        >>> model = torch.nn.ModuleDict({"part_region_embed": torch.nn.ModuleDict({"layers": torch.nn.ModuleList(
+        ...     [torch.nn.Linear(2, 8)])})})
+        >>> source = {"part_keypoint_embed.layers.0.weight": torch.ones(8, 2),
+        ...           "part_keypoint_embed.layers.0.bias": torch.ones(8)}
+        >>> transplant_part_region_weights(model, source)
+        ['part_region_embed.layers.0.weight', 'part_region_embed.layers.0.bias']
+        >>> model["part_region_embed"]["layers"][0].bias.tolist()
+        [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    """
+    state = nn_model.state_dict()
+    written: dict[str, Tensor] = {}
+    for source_prefix, prefix in PART_REGION_INIT_MAP:
+        for key, value in state.items():
+            if not key.startswith(prefix):
+                continue
+            source_key = source_prefix + key[len(prefix) :]
+            if source_key not in source_state:
+                raise ValueError(f"part-region start: the checkpoint has no {source_key!r}")
+            tensor = source_state[source_key]
+            if tensor.shape != value.shape:
+                raise ValueError(
+                    f"part-region start: {source_key!r} is {tuple(tensor.shape)}, {key!r} is {tuple(value.shape)}"
+                )
+            written[key] = tensor.detach().clone().to(dtype=value.dtype)
+    head_keys = sorted(key for key in written if key.startswith("part_region_embed."))
+    if not head_keys:
+        raise ValueError("part-region start needs a model with keypoint_part_regions")
+    last_layer = max(int(key.split(".")[2]) for key in head_keys)
+    for name in ("weight", "bias"):
+        written[f"part_region_embed.layers.{last_layer}.{name}"][2:] = 0.0
+    nn_model.load_state_dict(written, strict=False)
+    return list(written)
+
+
+def load_part_region_init(nn_model: torch.nn.Module, weights_path: str, *, trust: bool = False) -> list[str]:
+    """Start the part-region pieces of ``nn_model`` from the checkpoint at ``weights_path``.
+
+    See :func:`transplant_part_region_weights`. The checkpoint holds its weights under ``"model"`` (the best-model
+    files of a training run).
+
+    Args:
+        nn_model: A model with ``keypoint_part_regions``.
+        weights_path: Path of a checkpoint of a part-anchor model with box output.
+        trust: Forwarded to :func:`rfdetr.utilities.io._safe_torch_load`.
+
+    Returns:
+        The keys of ``nn_model`` that were written.
+
+    Raises:
+        ValueError: If the checkpoint has no ``"model"`` entry.
+    """
+    from rfdetr.utilities.io import _safe_torch_load
+
+    checkpoint = _safe_torch_load(weights_path, trust=trust)
+    if not isinstance(checkpoint, dict) or "model" not in checkpoint:
+        raise ValueError(f"part-region start: {weights_path!r} has no 'model' entry")
+    written = transplant_part_region_weights(nn_model, checkpoint["model"])
+    logger.info("PART_REGION_INIT: %d tensors copied from %s", len(written), weights_path)
+    return written
+
+
 def _warn_on_partial_load(incompatible: Any, pretrain_weights_path: str) -> None:
     """Emit a ``logger.warning`` when ``load_state_dict`` left non-trivial gaps.
 
@@ -758,6 +849,38 @@ def load_pretrain_weights(
         )
         incompatible = SimpleNamespace(
             missing_keys=[k for k in incompatible.missing_keys if k not in kp_fine_missing],
+            unexpected_keys=list(incompatible.unexpected_keys),
+        )
+    # Part regions (keypoint_part_regions) add ``part_region_embed.*`` (the in-box head), the part-box positional
+    # query ``transformer.decoder.part_region_pos_head.*`` and, with part units, ``transformer.part_unit_no_person``:
+    # new to every checkpoint trained without them. The region head restarts as a copy of the loaded keypoint head
+    # with a zero last layer; the positional query keeps its zero last layer.
+    if getattr(nn_model, "keypoint_part_regions", None):
+        region_new = ("part_region_embed.", "transformer.decoder.part_region_pos_head.", "transformer.part_unit_")
+        region_missing = [k for k in incompatible.missing_keys if k.startswith(region_new)]
+        if any(k.startswith("part_region_embed.") for k in region_missing):
+            nn_model.reset_part_region()
+        if region_missing:
+            logger.info(
+                "load_pretrain_weights: part-region weights are new to this checkpoint (%d tensors); the region "
+                "head starts as the keypoint head with a zero last layer.",
+                len(region_missing),
+            )
+            incompatible = SimpleNamespace(
+                missing_keys=[k for k in incompatible.missing_keys if k not in region_missing],
+                unexpected_keys=list(incompatible.unexpected_keys),
+            )
+    # Part tokens (keypoint_part_tokens) add ``part_tokens.*`` (scorer, normalisation, zero-start output layer): new
+    # to every checkpoint trained without them.
+    part_token_missing = [k for k in incompatible.missing_keys if k.startswith("part_tokens.")]
+    if part_token_missing:
+        logger.info(
+            "load_pretrain_weights: part-token weights are new to this checkpoint and keep their start state "
+            "(%d tensors).",
+            len(part_token_missing),
+        )
+        incompatible = SimpleNamespace(
+            missing_keys=[k for k in incompatible.missing_keys if k not in part_token_missing],
             unexpected_keys=list(incompatible.unexpected_keys),
         )
     _warn_on_partial_load(incompatible, pretrain_weights)

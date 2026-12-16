@@ -54,6 +54,7 @@ from rfdetr.models.heads.segmentation import SegmentationHead
 from rfdetr.models.matcher import build_matcher
 from rfdetr.models.math import MLP
 from rfdetr.models.postprocess import PostProcess
+from rfdetr.models.part_tokens import PartTokens, part_token_targets
 from rfdetr.models.part_units import PartUnits, build_part_units
 from rfdetr.models.transformer import Transformer, build_transformer, part_anchor_boxes
 from rfdetr.utilities.logger import get_logger
@@ -165,6 +166,7 @@ class LWDETR(nn.Module):
         grouppose_keypoint_dim_downscale: int = 1,
         keypoint_part_branch: list[int] | None = None,
         keypoint_part_anchors: list[list[int]] | None = None,
+        keypoint_part_regions: list[list[int]] | None = None,
         keypoint_part_anchor_units: bool = False,
         keypoint_part_anchor_noise: float = 0.4,
         keypoint_part_anchor_box_output: bool = False,
@@ -172,6 +174,7 @@ class LWDETR(nn.Module):
         keypoint_fine_stride: int = 0,
         keypoint_part_branch_freeze: bool = True,
         keypoint_part_branch_tune_blocks: list[int] | None = None,
+        keypoint_part_tokens: list[int] | None = None,
     ) -> None:
         """Initializes the model.
 
@@ -277,6 +280,37 @@ class LWDETR(nn.Module):
             # The decoder computes the part boxes from the original keypoints. ``object.__setattr__`` keeps the head
             # out of the decoder's ``_modules`` so no duplicate state-dict keys are created.
             object.__setattr__(self.transformer.decoder, "_keypoint_head", self.keypoint_embed)
+        # Part regions (keypoint_part_regions = the parts as [start, end) keypoint ranges; no part branch): from the
+        # second decoder layer on, the keypoint tokens of a part read the feature map around the tight box of that
+        # part's keypoints from the layer before. The decoder decodes those keypoints with this model's head.
+        self.keypoint_part_regions = [(int(start), int(end)) for start, end in (keypoint_part_regions or [])]
+        if self.keypoint_part_regions:
+            if self.keypoint_embed is None or not getattr(self.transformer, "keypoint_part_regions", None):
+                raise ValueError(
+                    "keypoint_part_regions needs the GroupPose keypoint head and a transformer with part regions"
+                )
+            if self.keypoint_part_branch:
+                raise ValueError("keypoint_part_regions cannot be combined with keypoint_part_branch")
+            # ``object.__setattr__`` keeps the head out of the decoder's ``_modules`` (no duplicate state-dict keys).
+            object.__setattr__(self.transformer.decoder, "_keypoint_head", self.keypoint_embed)
+        # Part regions, in-box output: in the layers after the first, a part keypoint is ``part box centre + region
+        # head output * part box size`` (the box its token read), for a person and for a part unit alike; channels
+        # 2-6 are the keypoint head's (detached) plus the region head's. The region head's last layer starts at zero:
+        # untrained, it puts a part's keypoints at the centre of the part box. The keypoint head keeps its own
+        # person-relative output in every layer: the part boxes are computed from it, so it keeps its loss
+        # (``pred_keypoints_base``) and the matcher reads it (``pred_keypoints_match``).
+        self.part_region_embed: MLP | None = None
+        if self.keypoint_part_regions:
+            assert self.keypoint_embed is not None
+            self.part_region_embed = copy.deepcopy(self.keypoint_embed)
+            region_out_layer = cast(nn.Linear, self.part_region_embed.layers[-1])
+            nn.init.constant_(region_out_layer.weight.data, 0)
+            nn.init.constant_(region_out_layer.bias.data, 0)
+            region_route = torch.zeros(sum(self.num_keypoints_per_class), 8, dtype=torch.bool)
+            for start, end in self.keypoint_part_regions:
+                region_route[start:end, :7] = True  # channel 7 feeds the person score: always the keypoint head's
+            self._part_region_route: Tensor
+            self.register_buffer("_part_region_route", region_route, persistent=False)
         # Part units (keypoint_part_anchor_units, training only): the branch is also trained on ground-truth part
         # boxes, of people and of part-only instances (face / hand datasets), see ``rfdetr.models.part_units``.
         # A unit's keypoints are ``box centre + correction * box size``; the box carries DN-DETR box noise.
@@ -286,9 +320,13 @@ class LWDETR(nn.Module):
         # eval-mode forward with targets also runs the units, on the exact ground-truth part boxes (no box noise).
         self.part_units_in_eval = False
         if self.keypoint_part_anchor_units and not (
-            self.keypoint_part_anchors and getattr(self.transformer, "keypoint_part_anchor_units", False)
+            (self.keypoint_part_anchors or self.keypoint_part_regions)
+            and getattr(self.transformer, "keypoint_part_anchor_units", False)
         ):
-            raise ValueError("keypoint_part_anchor_units needs keypoint_part_anchors and a transformer with part units")
+            raise ValueError(
+                "keypoint_part_anchor_units needs keypoint_part_anchors or keypoint_part_regions and a transformer "
+                "with part units"
+            )
         # Box output (keypoint_part_anchor_box_output): a person's branch keypoints are decoded as a part unit's,
         # ``part box centre + head output * part box size`` with the other channels the head output itself. The head
         # then computes one function for people and for part units. The untrained branch (last layer zero) outputs
@@ -308,6 +346,23 @@ class LWDETR(nn.Module):
         self.keypoint_fine_stride = int(keypoint_fine_stride)
         if self.keypoint_fine_stride and getattr(self.transformer, "kp_fine_map", None) is None:
             raise ValueError("keypoint_fine_stride needs a transformer with a keypoint fine map")
+        # Part tokens (keypoint_part_tokens = the encoder blocks that run them; empty = off): finer tokens of the
+        # best-scored face / hand tiles, added to the keypoint fine map (rfdetr.models.part_tokens).
+        self.part_tokens: PartTokens | None = None
+        if keypoint_part_tokens:
+            if not (self.keypoint_part_regions and self.keypoint_fine_stride):
+                raise ValueError("keypoint_part_tokens needs keypoint_part_regions and keypoint_fine_stride")
+            encoder = getattr(getattr(self.backbone[0], "encoder", None), "encoder", None)
+            if not hasattr(encoder, "embeddings") or not hasattr(getattr(encoder, "config", None), "num_windows"):
+                raise ValueError("keypoint_part_tokens needs a windowed DINOv2 encoder")
+            self.part_tokens = PartTokens(
+                int(encoder.config.hidden_size),
+                int(self.transformer.d_model),
+                list(keypoint_part_tokens),
+                int(encoder.config.patch_size),
+                self.keypoint_fine_stride,
+            )
+            self.part_tokens.bind(encoder)
         # keypoint_part_branch_freeze (default): only the part branch trains. False: the whole model trains with the
         # branch (new backbone, keypoint fine map). The original keypoints of the branch's parts are then no output
         # any more, yet the part boxes are computed from them, so they keep their own loss
@@ -405,6 +460,19 @@ class LWDETR(nn.Module):
         """True for a parameter / state-dict key that exists only with part anchors (``part_anchor_*``)."""
         return any(component.startswith("part_anchor") for component in name.split("."))
 
+    def reset_part_region(self) -> None:
+        """Part regions: the region head restarts as a copy of the keypoint head with a zero last layer.
+
+        Called after loading weights trained without part regions: the region head then reads the tokens through
+        the keypoint head's trained hidden layers, and an in-box output starts at the part box centre.
+        """
+        if self.part_region_embed is None or self.keypoint_embed is None:
+            return
+        self.part_region_embed.load_state_dict(self.keypoint_embed.state_dict())
+        last = cast(nn.Linear, self.part_region_embed.layers[-1])
+        nn.init.zeros_(last.weight)
+        nn.init.zeros_(last.bias)
+
     @staticmethod
     def is_part_unit_parameter(name: str) -> bool:
         """True for a parameter / state-dict key that exists only with part units (``part_unit_*``)."""
@@ -454,6 +522,110 @@ class LWDETR(nn.Module):
             "keypoints": units.keypoints,
             "areas": units.areas,
             "labels": units.labels,
+        }
+
+    def _part_region_delta(self, keypoint_hs: Tensor, frames: Tensor) -> tuple[Tensor, Tensor]:
+        """Part regions: the keypoint head's output with the in-box part keypoints routed in.
+
+        ``keypoint_hs`` is ``[L, B, N, K, C]`` (every layer) or ``[B, N, K, C]`` (export: the last layer); ``frames``
+        has the same leading shape with 4 channels: the box every token read, relative to its person box
+        (``TransformerDecoder._part_region_references``). For a part keypoint of a layer after the first, x, y become
+        ``frame offset + region head output * frame size`` (decoded against the person box by the caller, that is
+        ``part box centre + output * part box size``), and channels 2-6 the keypoint head's (detached) plus the region
+        head's. Every other value is the keypoint head's own.
+
+        Returns:
+            ``(delta, base)``: ``[..., K, 8]`` person-relative head outputs with the parts routed in, and the keypoint
+            head's own.
+        """
+        assert self.keypoint_embed is not None and self.part_region_embed is not None
+        base = torch.nan_to_num(cast(Tensor, self.keypoint_embed(keypoint_hs)), nan=0.0, posinf=0.0, neginf=0.0)
+        region = torch.nan_to_num(cast(Tensor, self.part_region_embed(keypoint_hs)), nan=0.0, posinf=0.0, neginf=0.0)
+        frames = frames.to(base.dtype)
+        routed = torch.cat(
+            [frames[..., :2] + region[..., :2] * frames[..., 2:], base[..., 2:].detach() + region[..., 2:]], dim=-1
+        )
+        return torch.where(self._part_region_layer_route(keypoint_hs), routed, base), base
+
+    def _part_region_layer_route(self, keypoint_hs: Tensor) -> Tensor:
+        """Which head outputs the region head replaces: the parts' channels 0-6, in every layer but the first.
+
+        Returns:
+            Boolean ``[L, 1, 1, K, 8]`` for per-layer tokens ``[L, B, N, K, C]``, else ``[K, 8]`` (one layer after the
+            first: export returns the last one).
+        """
+        route = self._part_region_route
+        if keypoint_hs.dim() != 5:
+            return route
+        after_first = torch.arange(keypoint_hs.shape[0], device=route.device) > 0
+        return route[None, None, None] & after_first[:, None, None, None, None]
+
+    def _part_region_keypoints(
+        self, keypoint_hs: Tensor, ref_unsigmoid: Tensor, frames: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Part regions: per-layer keypoints with the in-box part keypoints, and the keypoint head's own.
+
+        Returns:
+            ``(keypoints, match_keypoints, base_keypoints)``, each ``[L, B, N, ...]`` in the class-padded layout: the
+            output; the keypoint head's own person-relative keypoints, detached, for the matcher (an untrained region
+            head puts the part keypoints at the part box centres); and the same with gradient only where the region
+            head replaced them in ``keypoints`` (their loss: the part boxes are computed from them).
+        """
+        delta, base = self._part_region_delta(keypoint_hs, frames)
+        keypoints = self._decode_keypoint_delta(delta, ref_unsigmoid, None)
+        match_keypoints = self._decode_keypoint_delta(base.detach(), ref_unsigmoid, None)
+        # Every other value already has its loss through ``keypoints`` (it is the same tensor there).
+        base = torch.where(self._part_region_layer_route(keypoint_hs), base, base.detach())
+        return keypoints, match_keypoints, self._decode_keypoint_delta(base, ref_unsigmoid, None)
+
+    def _part_region_unit_outputs(
+        self, unit_tokens: list[Tensor | None], units: PartUnits
+    ) -> dict[str, Any] | None:
+        """Part units with part regions: per-layer keypoints of the valid units, with their targets.
+
+        ``unit_tokens`` holds, per part, the decoder's keypoint tokens ``[L, B, M, K_part, C]``. The layers after the
+        first are decoded as a person's part keypoints there (``_part_region_delta``): x, y = unit box centre + region
+        head output * unit box size, channels 2-6 the keypoint head's (detached) plus the region head's. The first
+        layer has no output: a person's first layer decodes against the person box, which a unit does not have.
+
+        Returns:
+            ``pred_keypoints`` ``[L - 1, U, K, 8]`` in the class-padded layout, the units' ``keypoints``
+            ``[U, K, 3]``, ``areas`` ``[U]`` and ``labels`` ``[U]``, and ``first_layer`` = 1; ``None`` when no part
+            produced tokens.
+        """
+        assert self.keypoint_embed is not None and self.part_region_embed is not None
+        total_keypoints = sum(self.num_keypoints_per_class)
+        predictions = []
+        for (start, end), tokens, boxes, valid in zip(
+            sorted(self.keypoint_part_regions), unit_tokens, units.boxes, units.valid
+        ):
+            if tokens is None or boxes is None or valid is None:
+                continue
+            tokens = tokens[1:]
+            base = torch.nan_to_num(cast(Tensor, self.keypoint_embed(tokens)), nan=0.0, posinf=0.0, neginf=0.0)
+            region = torch.nan_to_num(cast(Tensor, self.part_region_embed(tokens)), nan=0.0, posinf=0.0, neginf=0.0)
+            boxes = boxes.to(region.dtype)
+            centre = boxes[None, :, :, None, :2]
+            size = boxes[None, :, :, None, 2:]
+            routed = torch.cat(
+                [centre + region[..., :2] * size, base[..., 2:].detach() + region[..., 2:]], dim=-1
+            )
+            part = torch.where(self._part_region_route[start:end], routed, base)  # [L - 1, B, M, K_part, 8]
+            part = part[:, valid]  # [L - 1, U_part, K_part, 8]
+            before = part.new_zeros(part.shape[0], part.shape[1], start, part.shape[-1])
+            after = part.new_zeros(part.shape[0], part.shape[1], total_keypoints - end, part.shape[-1])
+            predictions.append(torch.cat([before, part, after], dim=2))
+        if not predictions:
+            return None
+        compact = torch.cat(predictions, dim=1)  # [L - 1, U, K, 8]
+        if compact.shape[1] != units.count:
+            raise ValueError(f"part units: {compact.shape[1]} predictions for {units.count} targets")
+        return {
+            "pred_keypoints": self._format_keypoint_output(compact, compact.shape[0], compact.shape[1]),
+            "keypoints": units.keypoints,
+            "areas": units.areas,
+            "labels": units.labels,
+            "first_layer": 1,  # ``pred_keypoints[0]`` is the second decoder layer (criterion: its loss keys)
         }
 
     def freeze_all_but_part_branch(self) -> None:
@@ -878,7 +1050,7 @@ class LWDETR(nn.Module):
         if self.keypoint_part_anchor_units and run_units and targets is not None:
             part_units = build_part_units(
                 targets,
-                self.keypoint_part_anchors,
+                self.keypoint_part_anchors or self.keypoint_part_regions,
                 self.num_queries,
                 self.keypoint_part_anchor_noise if self.training else 0.0,
                 samples.tensors.device,
@@ -889,6 +1061,21 @@ class LWDETR(nn.Module):
         if self.keypoint_part_fine_stride or self.keypoint_fine_stride:
             transformer_kwargs["part_image"] = samples.tensors
             transformer_kwargs["part_image_mask"] = samples.mask
+        part_scores: Tensor | None = None
+        part_score_targets: Tensor | None = None
+        if self.part_tokens is not None:
+            if self.training and targets is not None:
+                patch_size = self.part_tokens.patch_size
+                part_score_targets = part_token_targets(
+                    targets,
+                    self.keypoint_part_regions,
+                    samples.mask,
+                    patch_size,
+                    (samples.tensors.shape[-2] // patch_size, samples.tensors.shape[-1] // patch_size),
+                ).to(samples.tensors.device)
+            transformer_kwargs["kp_fine_extra"], part_scores = self.part_tokens(
+                samples.tensors, samples.mask, part_score_targets
+            )
 
         transformer_outputs = self.transformer(
             srcs,
@@ -951,6 +1138,11 @@ class LWDETR(nn.Module):
                     outputs_keypoints, score_keypoints, match_keypoints, base_keypoints = (
                         self._part_anchor_keypoints(keypoint_hs, ref_unsigmoid)
                     )
+                elif self.keypoint_part_regions:
+                    # Part regions: the transformer's entry 7 holds the box every keypoint token read.
+                    outputs_keypoints, match_keypoints, base_keypoints = self._part_region_keypoints(
+                        keypoint_hs, ref_unsigmoid, transformer_outputs[7]
+                    )
                 else:
                     outputs_keypoints_delta, original_delta = self._keypoint_head_delta(keypoint_hs)
                     outputs_keypoints = self._decode_keypoint_delta(
@@ -975,7 +1167,11 @@ class LWDETR(nn.Module):
                 out["pred_keypoints_score"] = score_keypoints
             if part_units is not None:
                 # Part units' tokens: the transformer's entry directly before ``cls_ts``.
-                unit_outputs = self._part_unit_outputs(transformer_outputs[-2], part_units)
+                unit_outputs = (
+                    self._part_region_unit_outputs(transformer_outputs[-2], part_units)
+                    if self.keypoint_part_regions
+                    else self._part_unit_outputs(transformer_outputs[-2], part_units)
+                )
                 if unit_outputs is not None:
                     out["part_units"] = unit_outputs
             if self.aux_loss:
@@ -993,6 +1189,10 @@ class LWDETR(nn.Module):
                 out["pred_keypoints_base"] = base_keypoints[-1]
                 for aux, layer_keypoints in zip(out.get("aux_outputs", []), base_keypoints[:-1]):
                     aux["pred_keypoints_base"] = layer_keypoints
+            if part_scores is not None and part_score_targets is not None:
+                # Part tokens: the scorer's logits and their targets (criterion ``loss_part_score``).
+                out["pred_part_scores"] = part_scores
+                out["part_score_targets"] = part_score_targets
             if pose_out is not None and pose_logits is not None and pose_valid is not None:
                 out["pose_logits"] = pose_logits[-1]
                 out["pose_valid"] = pose_valid
@@ -1252,6 +1452,7 @@ class LWDETR(nn.Module):
             query_feat_weight,
             cross_attn_srcs=cross_attn_srcs,
             part_image=tensors if self.keypoint_part_fine_stride or self.keypoint_fine_stride else None,
+            kp_fine_extra=self.part_tokens(tensors)[0] if self.part_tokens is not None else None,
         )
         if self.pose_stream_enabled:
             return self._forward_export_detrpose_v2(transformer_outputs)
@@ -1282,6 +1483,11 @@ class LWDETR(nn.Module):
                     # Part anchors: the original head's output first; the branch's correction is added below.
                     outputs_keypoints_delta = self.keypoint_embed(keypoint_hs[..., : keypoint_hs.shape[-2] // 2, :])
                     original_delta = outputs_keypoints_delta
+                elif self.keypoint_part_regions:
+                    # Part regions: the part keypoints of the layers after the first, in their part boxes (the
+                    # transformer's entry 7), as ``_part_region_keypoints`` in ``forward``.
+                    outputs_keypoints_delta, _ = self._part_region_delta(keypoint_hs, transformer_outputs[7])
+                    original_delta = None
                 else:
                     outputs_keypoints_delta, original_delta = self._keypoint_head_delta(keypoint_hs)
                 # Same math as ``forward``'s ``delta_xy * ref_wh.unsqueeze(-2) + ref_xy.unsqueeze(-2)``, but on the
@@ -1530,6 +1736,8 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         grouppose_keypoint_dim_downscale=getattr(args, "grouppose_keypoint_dim_downscale", 1),
         keypoint_part_branch=getattr(args, "keypoint_part_branch", None),
         keypoint_part_anchors=getattr(args, "keypoint_part_anchors", None),
+        keypoint_part_regions=getattr(args, "keypoint_part_regions", None),
+        keypoint_part_tokens=getattr(args, "keypoint_part_tokens", None),
         keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
         keypoint_part_anchor_noise=getattr(args, "keypoint_part_anchor_noise", 0.4),
         keypoint_part_anchor_box_output=getattr(args, "keypoint_part_anchor_box_output", False),
@@ -1556,6 +1764,10 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
         weight_dict["loss_keypoints_findable"] = getattr(args, "keypoint_findable_loss_coef", 0.0)
         weight_dict["loss_keypoints_visible"] = getattr(args, "keypoint_visible_loss_coef", 0.0)
         weight_dict["loss_keypoints_nll"] = getattr(args, "keypoint_nll_loss_coef", 0.0)
+    if getattr(args, "keypoint_part_tokens", None):
+        # Part scorer (rfdetr.models.part_tokens): its input is detached, so this loss trains the scorer alone and
+        # its weight only scales that one layer's gradient.
+        weight_dict["loss_part_score"] = 1.0
     pose_stream = has_keypoints and getattr(args, "keypoint_decoder", "grouppose") == "detrpose_v2"
     if pose_stream:
         # Original DETRPose weights: loss_vfl 2, loss_keypoints (L1) 10, loss_oks 4. L1 stays RF-DETR's part-weighted
@@ -1590,7 +1802,9 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
     sum_group_losses = getattr(args, "sum_group_losses", False)
     # Part units (keypoint_part_anchor_units): the criterion needs the parts to recognise part-only instances.
     part_unit_groups = (
-        getattr(args, "keypoint_part_anchors", None) if getattr(args, "keypoint_part_anchor_units", False) else None
+        (getattr(args, "keypoint_part_anchors", None) or getattr(args, "keypoint_part_regions", None))
+        if getattr(args, "keypoint_part_anchor_units", False)
+        else None
     )
     if args.segmentation_head:
         criterion = SetCriterion(

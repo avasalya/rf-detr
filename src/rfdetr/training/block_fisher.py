@@ -23,11 +23,59 @@ import argparse
 import json
 from pathlib import Path
 
+import torch
 from torch import nn
 
 from rfdetr.models.lwdetr import encoder_block_index
 
 FILE_PATTERN = "block_fisher_rank*.json"
+
+
+def restrict_loss_to_keypoints(criterion: nn.Module, ranges: list[list[int]]) -> int:
+    """Make ``criterion``'s loss the keypoint loss of the keypoints in ``ranges`` and nothing else (in place).
+
+    The per-keypoint loss weights outside ``ranges`` and the weight of every loss that is no keypoint loss
+    (``weight_dict`` keys not starting with ``loss_keypoints``) are set to 0. For the block sensitivity probe: the
+    gradient that reaches the encoder is then the one of, e.g., the face and hand keypoints alone.
+
+    Args:
+        criterion: The training criterion, with ``keypoint_loss_weights`` (one weight per keypoint) and
+            ``weight_dict``.
+        ranges: ``[start, end)`` keypoint index ranges to keep.
+
+    Returns:
+        Number of keypoints kept.
+
+    Raises:
+        ValueError: Without per-keypoint weights, with FAMO (its weights change every step), or when ``ranges``
+            keeps no keypoint.
+
+    Examples:
+        >>> criterion = nn.Module()
+        >>> criterion.register_buffer("keypoint_loss_weights", torch.ones(5))
+        >>> criterion.weight_dict = {"loss_ce": 2.0, "loss_keypoints_l1": 3.0, "loss_keypoints_l1_0": 3.0}
+        >>> restrict_loss_to_keypoints(criterion, [[1, 3]])
+        2
+        >>> criterion.keypoint_loss_weights.tolist(), criterion.weight_dict
+        ([0.0, 1.0, 1.0, 0.0, 0.0], {'loss_ce': 0.0, 'loss_keypoints_l1': 3.0, 'loss_keypoints_l1_0': 3.0})
+    """
+    weights = getattr(criterion, "keypoint_loss_weights", None)
+    if weights is None:
+        raise ValueError("block_fisher_keypoints needs per-keypoint loss weights (keypoint_loss_weights)")
+    if getattr(criterion, "famo", None) is not None:
+        raise ValueError("block_fisher_keypoints cannot be combined with keypoint_famo")
+    keep = torch.zeros(weights.shape[0], dtype=torch.bool, device=weights.device)
+    for start, end in ranges:
+        keep[int(start) : int(end)] = True
+    if not bool(keep.any()):
+        raise ValueError(f"block_fisher_keypoints keeps no keypoint: {ranges}")
+    with torch.no_grad():
+        weights[~keep] = 0.0
+    weight_dict = criterion.weight_dict
+    for key in weight_dict:
+        if not key.startswith("loss_keypoints"):
+            weight_dict[key] = 0.0
+    return int(keep.sum())
 
 
 class BlockFisher:

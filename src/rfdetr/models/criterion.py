@@ -1705,7 +1705,31 @@ class SetCriterion(nn.Module):
         losses = self._matched_losses(outputs, targets, normalizer)
         for key, value in self._part_unit_losses(outputs, normalizer).items():
             losses[key] = losses[key] + value
+        losses.update(self._part_score_loss(outputs, normalizer))
         return losses
+
+    @staticmethod
+    def _part_score_loss(outputs: dict[str, Any], num_boxes: Tensor) -> dict[str, Tensor]:
+        """Loss of the part scorer (``rfdetr.models.part_tokens``): binary cross-entropy per token.
+
+        ``pred_part_scores`` ``[B, Hc, Wc]`` are logits; ``part_score_targets`` is 1 inside a labelled part's box, 0
+        outside and -1 on padding (ignored). The mean over an image's tokens, summed over the images, divided by
+        ``num_boxes`` as every weighted loss. Empty without part tokens.
+
+        Examples:
+            >>> outputs = {"pred_part_scores": torch.zeros(1, 1, 2),
+            ...            "part_score_targets": torch.tensor([[[1.0, -1.0]]])}
+            >>> round(float(SetCriterion._part_score_loss(outputs, torch.tensor(1.0))["loss_part_score"]), 4)
+            0.6931
+        """
+        logits = outputs.get("pred_part_scores")
+        target = outputs.get("part_score_targets")
+        if logits is None or target is None:
+            return {}
+        valid = (target >= 0).to(logits.dtype).float()
+        loss = F.binary_cross_entropy_with_logits(logits.float(), target.clamp(min=0).float(), reduction="none")
+        per_image = (loss * valid).flatten(1).sum(dim=1) / valid.flatten(1).sum(dim=1).clamp(min=1.0)
+        return {"loss_part_score": per_image.sum() / num_boxes}
 
     def _part_unit_losses(self, outputs: dict[str, Any], num_boxes: Tensor) -> dict[str, Tensor]:
         """Keypoint loss of the model's part units, per decoder layer, under the matched keypoint losses' keys.
@@ -1714,22 +1738,24 @@ class SetCriterion(nn.Module):
         ``LWDETR._part_unit_outputs``). A unit is predicted once, a matched person once per query group, so with
         ``num_boxes`` counting every group the units' sum is multiplied by the group count: a unit weighs as much as
         a person. Layers ``0..L-2`` use the auxiliary keys ``_<i>``, the last layer the plain keys; a layer whose keys
-        the matched losses did not produce is skipped.
+        the matched losses did not produce is skipped. ``outputs["part_units"]["first_layer"]`` (part regions: 1)
+        is the decoder layer of ``pred_keypoints[0]`` when the units have no output for the first layers.
         """
         units = outputs.get("part_units")
         if units is None or "keypoints" not in self.losses:
             return {}
         predictions = units["pred_keypoints"]
-        num_layers = predictions.shape[0]
+        first_layer = int(units.get("first_layer", 0))
+        num_layers = predictions.shape[0] + first_layer
         has_aux = bool(outputs.get("aux_outputs"))
         group_scale = 1.0 if self.sum_group_losses or not self.training else float(self.group_detr)
         losses: dict[str, Tensor] = {}
-        for layer in range(num_layers):
+        for layer in range(first_layer, num_layers):
             if layer < num_layers - 1 and not has_aux:
                 continue
             suffix = "" if layer == num_layers - 1 else f"_{layer}"
             loss_l1, loss_findable, loss_visible, loss_nll = compute_l1_keypoint_loss(
-                all_pred_keypoints=predictions[layer],
+                all_pred_keypoints=predictions[layer - first_layer],
                 target_keypoints=units["keypoints"].to(predictions.device),
                 target_classes=units["labels"].to(predictions.device),
                 target_areas=units["areas"].to(predictions.device),

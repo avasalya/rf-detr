@@ -23,6 +23,7 @@ from rfdetr.training.module_model import RFDETRModelModule
 from rfdetr.training.param_groups import (
     NEW_PART_PREFIXES,
     _build_param_dicts,
+    freeze_all_but_part_region_heads,
     get_param_dict,
     regroup_unmerged_optimizer_state,
     regroup_unmerged_scheduler_kwargs,
@@ -153,6 +154,26 @@ class TestGetParamDict:
                 assert {**group, "lr": args.lr} == dict(before[parameter_id])
             else:
                 assert group == dict(before[parameter_id])
+
+    def test_part_region_heads_only_gives_the_optimizer_only_those(
+        self, nano_model_and_args: tuple[LWDETR, Any]
+    ) -> None:
+        """After `freeze_all_but_part_region_heads` the optimizer groups hold the part-region tensors and no other."""
+        model, args = nano_model_and_args
+        model.part_region_embed = nn.Linear(4, 4)
+
+        trainable = freeze_all_but_part_region_heads(model)
+
+        grouped = [id(p) for group in get_param_dict(args, model) for p in group["params"]]
+        assert trainable == 2
+        assert sorted(grouped) == sorted(id(p) for p in model.part_region_embed.parameters())
+
+    def test_part_region_heads_only_needs_part_regions(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """A model without part-region tensors is refused."""
+        model, _ = nano_model_and_args
+
+        with pytest.raises(ValueError, match="part_region_heads_only needs a model with keypoint_part_regions"):
+            freeze_all_but_part_region_heads(model)
 
     def test_tune_blocks_train_only_those_encoder_blocks(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
         """`keypoint_part_branch_tune_blocks` leaves exactly those encoder blocks trainable (no part branch here)."""

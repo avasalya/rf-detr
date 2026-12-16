@@ -58,6 +58,8 @@ class BuilderArgs(Protocol):
     keypoint_part_anchor_box_output: bool
     keypoint_part_fine_stride: int
     keypoint_fine_stride: int
+    keypoint_part_regions: list[list[int]]
+    keypoint_part_tokens: list[int]
     keypoint_part_branch_freeze: bool
     keypoint_part_branch_tune_blocks: list[int] | None
     dual_projector: bool

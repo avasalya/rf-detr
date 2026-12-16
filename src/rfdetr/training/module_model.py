@@ -44,8 +44,13 @@ from rfdetr.config import (
 from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.models.lwdetr import build_criterion_from_config, build_model_from_config
 from rfdetr.models.matcher import HungarianMatcher
-from rfdetr.models.weights import apply_lora, interpolate_position_embeddings, load_pretrain_weights
-from rfdetr.training.block_fisher import BlockFisher
+from rfdetr.models.weights import (
+    apply_lora,
+    interpolate_position_embeddings,
+    load_part_region_init,
+    load_pretrain_weights,
+)
+from rfdetr.training.block_fisher import BlockFisher, restrict_loss_to_keypoints
 from rfdetr.training.backbone_align import backbone_align_loss, build_align_teacher, freeze_all_but_backbone
 from rfdetr.training.feature_distill import BackboneMapCapture, feature_distill_loss, split_batch, teacher_side
 from rfdetr.training.callbacks.coco_eval import _get_ema_inner_module
@@ -53,6 +58,7 @@ from rfdetr.training.cuda_graph_step import CudaGraphTrainingRunner
 from rfdetr.training.fused_adamw_ema import LIBDEVICE_FUNCTIONS, UNSUPPORTED_ADAMW_OPTIONS, FusedAdamWEMA
 from rfdetr.training.param_groups import (
     _build_param_dicts,
+    freeze_all_but_part_region_heads,
     get_param_dict,
     regroup_unmerged_optimizer_state,
     regroup_unmerged_scheduler_kwargs,
@@ -599,6 +605,9 @@ class RFDETRModelModule(LightningModule):
                     logger.info(
                         "Reset keypoint Gaussian precision outputs to unit values after pretrained weight load."
                     )
+            # Part-region start (TrainConfig.part_region_init_weights): after the main weights, never on a resume.
+            if train_config.part_region_init_weights is not None:
+                load_part_region_init(self.model, train_config.part_region_init_weights)
         # Backbone alignment (TrainConfig.backbone_align_teacher): the encoder and the projectors learn the feature
         # maps of a frozen teacher backbone; everything outside the backbone is frozen and training_step runs only
         # the two backbones. The teacher sits in a tuple so it is no submodule: it is not saved in checkpoints, not
@@ -654,12 +663,26 @@ class RFDETRModelModule(LightningModule):
                 "Block sensitivity probe: %d batches, blocks %s, no optimizer step",
                 train_config.block_fisher_batches, sorted(self._block_fisher.traces),
             )
+        # New heads first (TrainConfig.part_region_heads_only): only the part-region pieces train.
+        if train_config.part_region_heads_only:
+            if self._align_teacher is not None or self._block_fisher is not None:
+                raise ValueError(
+                    "part_region_heads_only cannot be combined with backbone_align_teacher or block_fisher_batches"
+                )
+            trainable = freeze_all_but_part_region_heads(self.model)
+            logger.info("New heads first: %d part-region tensors train; the rest is frozen", trainable)
         if model_config.backbone_lora:
             apply_lora(self.model)
 
         # Build criterion/postprocessors after potential num_classes alignment so
         # they are constructed with a config that matches the current model head.
         self.criterion, self.postprocess = build_criterion_from_config(self.model_config, self.train_config)
+        # Block sensitivity probe on some keypoints only (TrainConfig.block_fisher_keypoints).
+        if train_config.block_fisher_keypoints:
+            if self._block_fisher is None:
+                raise ValueError("block_fisher_keypoints needs block_fisher_batches > 0")
+            kept = restrict_loss_to_keypoints(self.criterion, train_config.block_fisher_keypoints)
+            logger.info("Block sensitivity probe: the loss is the keypoint loss of %d keypoints", kept)
 
         # torch.compile is opt-in: set model_config.compile=True to enable.
         # Only enabled on CUDA; MPS and CPU do not benefit from compilation.

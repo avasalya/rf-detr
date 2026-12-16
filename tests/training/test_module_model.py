@@ -277,6 +277,100 @@ def test_keep_keypoint_precision_skips_the_reset_after_pretrained_load(tmp_path)
     fake_model.reset_keypoint_gaussian_parameters.assert_not_called()
 
 
+def test_part_region_init_weights_are_loaded_after_the_pretrained_weights(tmp_path) -> None:
+    """part_region_init_weights is applied to the model once, after load_pretrain_weights."""
+    mc = _base_model_config(pretrain_weights="/fake/base.pth")
+    tc = _base_train_config(tmp_path, part_region_init_weights="/fake/part_anchor.pth")
+    fake_model = _fake_model()
+    events: list[str] = []
+
+    with (
+        patch("rfdetr.training.module_model.build_model_from_config", return_value=fake_model),
+        patch("rfdetr.training.module_model.load_pretrain_weights") as mock_load_pretrain_weights,
+        patch("rfdetr.training.module_model.load_part_region_init") as mock_load_part_region_init,
+        patch(
+            "rfdetr.training.module_model.build_criterion_from_config",
+            return_value=(_fake_criterion(), _fake_postprocess()),
+        ),
+    ):
+        mock_load_pretrain_weights.side_effect = lambda *_args, **_kwargs: events.append("base")
+        mock_load_part_region_init.side_effect = lambda *_args, **_kwargs: events.append("parts")
+
+        from rfdetr.training.module_model import RFDETRModelModule
+
+        RFDETRModelModule(mc, tc)
+
+    mock_load_part_region_init.assert_called_once_with(fake_model, "/fake/part_anchor.pth")
+    assert events == ["base", "parts"]
+
+
+def test_part_region_init_weights_are_not_loaded_on_a_resume(tmp_path) -> None:
+    """Without pretrain_weights (a resume restores every weight) the part-region start is not applied."""
+    mc = _base_model_config()
+    tc = _base_train_config(tmp_path, part_region_init_weights="/fake/part_anchor.pth")
+
+    with (
+        patch("rfdetr.training.module_model.build_model_from_config", return_value=_fake_model()),
+        patch("rfdetr.training.module_model.load_part_region_init") as mock_load_part_region_init,
+        patch(
+            "rfdetr.training.module_model.build_criterion_from_config",
+            return_value=(_fake_criterion(), _fake_postprocess()),
+        ),
+    ):
+        from rfdetr.training.module_model import RFDETRModelModule
+
+        RFDETRModelModule(mc, tc)
+
+    mock_load_part_region_init.assert_not_called()
+
+
+def test_block_fisher_keypoints_needs_the_probe(tmp_path) -> None:
+    """block_fisher_keypoints without block_fisher_batches is refused."""
+    mc = _base_model_config()
+    tc = _base_train_config(tmp_path, block_fisher_keypoints=[[23, 133]])
+
+    with (
+        patch("rfdetr.training.module_model.build_model_from_config", return_value=_fake_model()),
+        patch(
+            "rfdetr.training.module_model.build_criterion_from_config",
+            return_value=(_fake_criterion(), _fake_postprocess()),
+        ),
+    ):
+        from rfdetr.training.module_model import RFDETRModelModule
+
+        with pytest.raises(ValueError, match="block_fisher_keypoints needs block_fisher_batches > 0"):
+            RFDETRModelModule(mc, tc)
+
+
+def test_part_region_heads_only_freezes_the_rest(tmp_path) -> None:
+    """With part_region_heads_only only the part-region tensors stay trainable."""
+    mc = _base_model_config()
+    tc = _base_train_config(tmp_path, part_region_heads_only=True)
+    named = [
+        ("part_region_embed.layers.0.weight", nn.Parameter(torch.zeros(2, 2))),
+        ("transformer.decoder.part_region_pos_head.layers.0.weight", nn.Parameter(torch.zeros(2, 2))),
+        ("transformer.part_unit_no_person", nn.Parameter(torch.zeros(2))),
+        ("keypoint_embed.layers.0.weight", nn.Parameter(torch.zeros(2, 2))),
+        ("backbone.0.encoder.weight", nn.Parameter(torch.zeros(2, 2))),
+        ("transformer.decoder.layers.0.weight", nn.Parameter(torch.zeros(2, 2))),
+    ]
+    fake_model = _fake_model()
+    fake_model.named_parameters.side_effect = lambda: iter(named)
+
+    with (
+        patch("rfdetr.training.module_model.build_model_from_config", return_value=fake_model),
+        patch(
+            "rfdetr.training.module_model.build_criterion_from_config",
+            return_value=(_fake_criterion(), _fake_postprocess()),
+        ),
+    ):
+        from rfdetr.training.module_model import RFDETRModelModule
+
+        RFDETRModelModule(mc, tc)
+
+    assert [parameter.requires_grad for _, parameter in named] == [True, True, True, False, False, False]
+
+
 def _make_batch(batch_size=2, channels=3, h=16, w=16):
     """Build a (NestedTensor, targets) tuple for testing.
 

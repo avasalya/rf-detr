@@ -832,6 +832,19 @@ class ModelConfig(BaseConfig):
     # three neighbouring Transformer blocks, picked by their sensitivity to the hand loss
     # (rfdetr.training.block_fisher, TrainConfig.block_fisher_batches). None = off.
     keypoint_part_branch_tune_blocks: list[int] | None = None
+    # Part regions (GroupPose keypoint decoder, no part branch): the parts as [start, end) keypoint ranges (e.g.
+    # [[23, 91], [91, 112], [112, 133]] = face, left hand, right hand of COCO-WholeBody). From the second decoder
+    # layer on, the keypoint tokens of a part read the feature map around the tight box of that part's keypoints from
+    # the layer before, in place of the person box, and get that box as an added positional query (zero before
+    # training). The whole model trains; no second decoder and no extra tokens. After the per-layer reference
+    # regions of "Single-Query Person-Centric Bimanual Hand-Object Interaction Detection"
+    # (https://arxiv.org/abs/2609.12155). Empty = off.
+    keypoint_part_regions: list[list[int]] = Field(default_factory=list)
+    # Part tokens (needs keypoint_part_regions, keypoint_fine_stride and a windowed DINOv2 encoder): the indices of
+    # the neighbouring encoder blocks (the ones the block sensitivity probe picks for the face and hand loss) that
+    # also run finer tokens of the 8 best-scored face / hand tiles; the result is added to the keypoint fine map
+    # (rfdetr.models.part_tokens). Empty = off.
+    keypoint_part_tokens: list[int] = Field(default_factory=list)
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -877,6 +890,10 @@ class ModelConfig(BaseConfig):
             )
         if not self.keypoint_part_branch_freeze and not self.keypoint_part_anchors:
             raise ValueError("keypoint_part_branch_freeze=False needs keypoint_part_anchors.")
+        if self.keypoint_part_regions and self.keypoint_part_branch:
+            raise ValueError("keypoint_part_regions cannot be combined with keypoint_part_branch.")
+        if self.keypoint_part_tokens and not (self.keypoint_part_regions and self.keypoint_fine_stride):
+            raise ValueError("keypoint_part_tokens needs keypoint_part_regions and keypoint_fine_stride.")
         if self.keypoint_fine_stride and self.keypoint_part_branch and self.keypoint_part_branch_freeze:
             raise ValueError(
                 "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False (the keypoint "
@@ -1397,6 +1414,22 @@ class TrainConfig(BaseConfig):
     # LR of the encoder blocks tuned with the part branch (ModelConfig.keypoint_part_branch_tune_blocks). None = the
     # encoder's layer-decayed LR. S2HAND (https://arxiv.org/abs/2611.10416): decoder 2e-5, tuned blocks 2e-6.
     lr_tune_blocks: float | None = Field(default=None, gt=0)
+    # New heads first (needs ModelConfig.keypoint_part_regions): only the part-region pieces train
+    # (``rfdetr.training.param_groups.PART_REGION_PREFIXES``); the loaded model stays exactly as trained. A second run
+    # that starts from this run's checkpoint with the option off then trains everything: head first, then all, after
+    # "Fine-Tuning can Distort Pretrained Features and Underperform Out-of-Distribution"
+    # (https://arxiv.org/abs/2202.10054). False = off.
+    part_region_heads_only: bool = False
+    # Start of the part-region pieces (needs ModelConfig.keypoint_part_regions; applied after pretrain_weights, never
+    # on a resume): path of a checkpoint of a part-anchor model with box output. Its in-box head, part-box positional
+    # query, "no person" token and (with keypoint_fine_stride) the keypoint fine map's image convolutions are copied
+    # in place of the zero / random start (rfdetr.models.weights.load_part_region_init). None = off.
+    part_region_init_weights: str | None = None
+    # Block sensitivity probe on these keypoints only ([start, end) ranges, e.g. the face and hands): the probe's
+    # loss is the keypoint loss of these keypoints; box, class and every other keypoint get weight 0
+    # (rfdetr.training.block_fisher.restrict_loss_to_keypoints). Needs block_fisher_batches > 0. Empty = the whole
+    # training loss.
+    block_fisher_keypoints: list[list[int]] = Field(default_factory=list)
     # Block sensitivity probe (rfdetr.training.block_fisher): > 0 = no optimizer step is taken; for the first this
     # many batches the squared gradients of the loss are summed per encoder block, then every rank writes
     # ``<output_dir>/block_fisher_rank<r>.json``. Run with keypoint_part_branch_tune_blocks = every block. 0 = off.

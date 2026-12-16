@@ -342,6 +342,19 @@ class TestCriterionPartUnits:
         for key, unit_sum in zip(KEYS, _unit_loss_sums(outputs, layer=0)):
             torch.testing.assert_close(actual[key + "_0"], matched[key + "_0"] + unit_sum / 6.0)
 
+    def test_units_starting_at_a_later_layer_use_that_layers_keys(self) -> None:
+        """``first_layer`` 1 with one layer of unit predictions (part regions, 2 decoder layers): the units' loss
+        goes to the final layer's keys and none to the ``_0`` keys."""
+        outputs = _outputs(with_units=True, with_aux=True)
+        outputs["part_units"]["pred_keypoints"] = outputs["part_units"]["pred_keypoints"][1:]
+        outputs["part_units"]["first_layer"] = 1
+        without_units = {key: value for key, value in outputs.items() if key != "part_units"}
+        matched = _criterion(None)(without_units, strip_part_only(_targets(), GROUPS), num_boxes=6.0)
+        actual = _criterion(GROUPS)(outputs, _targets())
+        for key, unit_sum in zip(KEYS, _unit_loss_sums(outputs, layer=0)):
+            torch.testing.assert_close(actual[key], matched[key] + unit_sum / 6.0)
+            torch.testing.assert_close(actual[key + "_0"], matched[key + "_0"])
+
     def test_a_unit_weighs_as_much_as_a_person(self) -> None:
         """With query groups a person is matched once per group and a unit predicted once: the units' sum is
         multiplied by the group count, so explicit ``num_boxes`` (people + units) x groups gives the same mean."""

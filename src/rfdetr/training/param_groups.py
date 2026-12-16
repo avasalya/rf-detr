@@ -24,6 +24,41 @@ logger = get_logger()
 # replaced (``rfdetr.models.weights.drop_foreign_backbone``).
 NEW_PART_PREFIXES = ("backbone.0.projector.", "backbone.0.cross_attn_projector.", "transformer.kp_fine_map.")
 
+# Parameter-name prefixes of the part-region pieces (``ModelConfig.keypoint_part_regions``) that no earlier checkpoint
+# has: the in-box head, the part-box positional query and the part units' "no person" token. With
+# ``TrainConfig.part_region_heads_only`` only these train.
+PART_REGION_PREFIXES = ("part_region_embed.", "transformer.decoder.part_region_pos_head.", "transformer.part_unit_")
+
+
+def freeze_all_but_part_region_heads(model: nn.Module) -> int:
+    """Freeze every parameter outside :data:`PART_REGION_PREFIXES` and return the number left trainable.
+
+    Args:
+        model: A model built with ``keypoint_part_regions``.
+
+    Returns:
+        Number of trainable parameter tensors (all of them under :data:`PART_REGION_PREFIXES`).
+
+    Raises:
+        ValueError: If the model has no trainable part-region parameter.
+
+    Examples:
+        >>> model = nn.ModuleDict({"part_region_embed": nn.Linear(2, 2), "keypoint_embed": nn.Linear(2, 2)})
+        >>> freeze_all_but_part_region_heads(model)
+        2
+        >>> [name for name, parameter in model.named_parameters() if parameter.requires_grad]
+        ['part_region_embed.weight', 'part_region_embed.bias']
+    """
+    trainable = 0
+    for name, parameter in model.named_parameters():
+        if name.startswith(PART_REGION_PREFIXES):
+            trainable += int(parameter.requires_grad)
+        else:
+            parameter.requires_grad_(False)
+    if trainable == 0:
+        raise ValueError("part_region_heads_only needs a model with keypoint_part_regions")
+    return trainable
+
 
 def get_vit_lr_decay_rate(name: str, lr_decay_rate: float = 1.0, num_layers: int = 12) -> float:
     """Calculate lr decay rate for different ViT blocks.

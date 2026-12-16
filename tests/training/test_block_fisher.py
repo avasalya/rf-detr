@@ -15,7 +15,7 @@ import torch
 from torch import nn
 
 from rfdetr.models.lwdetr import encoder_block_index
-from rfdetr.training.block_fisher import BlockFisher, best_window, load_scores, main
+from rfdetr.training.block_fisher import BlockFisher, best_window, load_scores, main, restrict_loss_to_keypoints
 
 
 def _encoder(blocks: int = 3) -> nn.Module:
@@ -111,6 +111,56 @@ class TestBlockFisher:
         path = probe.write(tmp_path / "probe", rank=3)
         assert path.name == "block_fisher_rank3.json"
         assert json.loads(path.read_text()) == {"rank": 3, "traces": {"0": [2.0], "1": [2.0]}}
+
+
+def _criterion(famo: bool = False) -> nn.Module:
+    """A criterion stand-in: 6 unit keypoint weights and a box, a class and two keypoint loss weights.
+
+    Examples:
+        >>> sorted(_criterion().weight_dict)
+        ['loss_bbox', 'loss_ce', 'loss_keypoints_l1', 'loss_keypoints_nll_0']
+    """
+    criterion = nn.Module()
+    criterion.register_buffer("keypoint_loss_weights", torch.ones(6))
+    criterion.weight_dict = {"loss_ce": 2.0, "loss_bbox": 5.0, "loss_keypoints_l1": 3.0, "loss_keypoints_nll_0": 1.5}
+    criterion.famo = object() if famo else None
+    return criterion
+
+
+class TestRestrictLossToKeypoints:
+    """``restrict_loss_to_keypoints`` leaves the keypoint loss of the given keypoints and nothing else."""
+
+    def test_keypoints_outside_the_ranges_get_zero_weight(self) -> None:
+        criterion = _criterion()
+
+        kept = restrict_loss_to_keypoints(criterion, [[1, 3], [5, 6]])
+
+        assert kept == 3
+        assert criterion.keypoint_loss_weights.tolist() == [0.0, 1.0, 1.0, 0.0, 0.0, 1.0]
+
+    def test_only_keypoint_losses_keep_their_weight(self) -> None:
+        criterion = _criterion()
+
+        restrict_loss_to_keypoints(criterion, [[1, 3]])
+
+        assert criterion.weight_dict == {
+            "loss_ce": 0.0, "loss_bbox": 0.0, "loss_keypoints_l1": 3.0, "loss_keypoints_nll_0": 1.5,
+        }
+
+    def test_famo_is_an_error(self) -> None:
+        with pytest.raises(ValueError, match="keypoint_famo"):
+            restrict_loss_to_keypoints(_criterion(famo=True), [[1, 3]])
+
+    def test_no_keypoint_weights_is_an_error(self) -> None:
+        criterion = nn.Module()
+        criterion.weight_dict = {"loss_ce": 2.0}
+
+        with pytest.raises(ValueError, match="keypoint_loss_weights"):
+            restrict_loss_to_keypoints(criterion, [[1, 3]])
+
+    def test_empty_ranges_are_an_error(self) -> None:
+        with pytest.raises(ValueError, match="keeps no keypoint"):
+            restrict_loss_to_keypoints(_criterion(), [[2, 2]])
 
 
 def _write(directory: Path, rank: int, traces: dict[str, list[float]]) -> None:

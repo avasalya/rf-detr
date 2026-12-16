@@ -68,6 +68,8 @@ _MC_NAMESPACE_FIELDS = {
     "keypoint_part_fine_stride",
     "keypoint_fine_stride",
     "keypoint_part_branch_freeze",
+    "keypoint_part_regions",
+    "keypoint_part_tokens",
     "keypoint_part_branch_tune_blocks",
     "dual_projector",
     "dual_projector_kp_only",
