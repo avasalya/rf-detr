@@ -388,7 +388,7 @@ def test_train_only_part_pieces_freezes_the_rest(tmp_path) -> None:
     ]
     fake_model = _fake_model()
     fake_model.named_parameters.side_effect = lambda: iter(named)
-    fake_model.part_tokens.blocks = [3, 4, 5]
+    fake_model.part_tokens = SimpleNamespace(blocks=[3, 4, 5])
 
     with (
         patch("rfdetr.training.module_model.build_model_from_config", return_value=fake_model),
