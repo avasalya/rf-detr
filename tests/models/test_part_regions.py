@@ -392,7 +392,9 @@ class TestTransformerPartRegionUnits:
         transformer = _unit_transformer()
         arguments, _ = _inputs()
         tokens = transformer(*arguments, cross_attn_srcs=None, part_unit_boxes=_unit_boxes())[-2][0]
-        tokens.sum().backward()
+        # A weighted sum: the plain sum of LayerNorm outputs (every layer ends in one) is constant, its gradient 0.
+        weights = torch.randn(tokens.shape, generator=torch.Generator().manual_seed(1))
+        (tokens * weights).sum().backward()
         assert bool(transformer.part_unit_no_person.grad.abs().sum() > 0)
         for layer in transformer.decoder.layers:
             assert bool(layer.kp_linear1.weight.grad.abs().sum() > 0)

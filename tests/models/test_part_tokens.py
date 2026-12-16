@@ -176,7 +176,8 @@ class TestPartTokens:
         features.sum().backward()
 
         for block in BLOCKS:
-            assert encoder.encoder.layer[block].mlp.fc1.weight.grad is not None
+            grad = encoder.encoder.layer[block].mlp.fc1.weight.grad
+            assert grad is not None and bool(grad.abs().sum() > 0)
         assert encoder.encoder.layer[3].mlp.fc1.weight.grad is None
         assert encoder.embeddings.patch_embeddings.projection.weight.grad is not None
         assert module.scorer.weight.grad is None

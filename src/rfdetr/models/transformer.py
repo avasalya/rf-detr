@@ -1679,6 +1679,12 @@ class TransformerDecoder(nn.Module):
         frames = torch.cat(
             [(token_boxes[..., :2] - person[..., :2]) / person_wh, token_boxes[..., 2:] / person_wh], dim=-1
         ).detach()
+        # Outside the parts the frame is the person box itself (0, 0, 1, 1), also for a zero-size person box (a
+        # two-stage proposal from the padding is all zeros with bbox_reparam), where size / size would give 0.
+        in_part = self._part_region_group_index < len(self.part_region_groups)  # [K]
+        frames = torch.where(
+            in_part[:, None].expand_as(frames), frames, frames.new_tensor([0.0, 0.0, 1.0, 1.0]).expand_as(frames)
+        )
         group_boxes = token_boxes[:, :, [start for start, _ in self.part_region_groups]]  # [B, N, G, 4]
         if ratios is None:
             token_reference = token_boxes[:, :, :, None, :]
