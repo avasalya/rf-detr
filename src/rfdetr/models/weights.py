@@ -239,9 +239,11 @@ def transplant_part_region_weights(nn_model: torch.nn.Module, source_state: dict
 
     Copied (``PART_REGION_INIT_MAP``): the in-box head, the part-box positional query, the "no person" token and the
     keypoint fine map's image convolutions, each only where ``nn_model`` has it. The fine map's fusion is not copied:
-    it was trained on the other model's keypoint map. The in-box head's x, y mean the same in both models (part box
-    centre + output * part box size); its other outputs are absolute there and an addition to the keypoint head's
-    here, so the rows 2-7 of its last layer are set to zero: those values start as the keypoint head's.
+    it was trained on the other model's keypoint map. The last layers of the in-box head and of the positional
+    query are set to zero: here the in-box head is a correction of the keypoint head's output and the positional
+    query an addition to the tokens, so the model starts as the one it was loaded from. (Copied whole, they were
+    trained on the other model's tokens and broke the face and hand start: job 273404, epoch 0 face 30.0, hands
+    24.2 / 21.6 against 79.8 / 56.0 / 53.7.)
 
     Args:
         nn_model: A model with ``keypoint_part_regions``.
@@ -256,13 +258,15 @@ def transplant_part_region_weights(nn_model: torch.nn.Module, source_state: dict
 
     Examples:
         >>> model = torch.nn.ModuleDict({"part_region_embed": torch.nn.ModuleDict({"layers": torch.nn.ModuleList(
-        ...     [torch.nn.Linear(2, 8)])})})
-        >>> source = {"part_keypoint_embed.layers.0.weight": torch.ones(8, 2),
-        ...           "part_keypoint_embed.layers.0.bias": torch.ones(8)}
-        >>> transplant_part_region_weights(model, source)
-        ['part_region_embed.layers.0.weight', 'part_region_embed.layers.0.bias']
-        >>> model["part_region_embed"]["layers"][0].bias.tolist()
-        [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        ...     [torch.nn.Linear(2, 2), torch.nn.Linear(2, 8)])})})
+        >>> source = {f"part_keypoint_embed.layers.{i}.{name}": torch.ones_like(value)
+        ...           for i, layer in enumerate(model["part_region_embed"]["layers"])
+        ...           for name, value in layer.named_parameters()}
+        >>> len(transplant_part_region_weights(model, source))
+        4
+        >>> layers = model["part_region_embed"]["layers"]
+        >>> layers[0].bias.tolist(), layers[1].bias.tolist()
+        ([1.0, 1.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
     """
     state = nn_model.state_dict()
     written: dict[str, Tensor] = {}
@@ -284,7 +288,14 @@ def transplant_part_region_weights(nn_model: torch.nn.Module, source_state: dict
         raise ValueError("part-region start needs a model with keypoint_part_regions")
     last_layer = max(int(key.split(".")[2]) for key in head_keys)
     for name in ("weight", "bias"):
-        written[f"part_region_embed.layers.{last_layer}.{name}"][2:] = 0.0
+        written[f"part_region_embed.layers.{last_layer}.{name}"].zero_()
+    position_keys = [key for key in written if key.startswith("transformer.decoder.part_region_pos_head.")]
+    if position_keys:
+        last_position = max(int(key.split(".")[-2]) for key in position_keys)
+        for name in ("weight", "bias"):
+            key = f"transformer.decoder.part_region_pos_head.layers.{last_position}.{name}"
+            if key in written:
+                written[key].zero_()
     nn_model.load_state_dict(written, strict=False)
     return list(written)
 

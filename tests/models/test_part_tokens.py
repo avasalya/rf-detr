@@ -193,6 +193,38 @@ class TestPartTokens:
             module.bind(_encoder())
 
 
+class TestZoomAndTiles:
+    """``zoom`` 3 (patch 4 at patch 12) and the number of kept tiles."""
+
+    def test_zoom_three_gives_the_same_fine_map_cells(self) -> None:
+        encoder = _encoder()
+        torch.manual_seed(1)
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, num_tiles=3, tile=TILE, zoom=3).eval()
+        module.bind(encoder)
+        nn.init.normal_(module.proj.weight)
+        images = _images()
+        encoder(images)
+
+        features, _ = module(images)
+
+        assert features.shape == (2, OUT, IMAGE // 4, IMAGE // 4)
+        assert int((_tile_energy(features) > 0).sum()) == 2 * 3
+
+    def test_more_tiles_are_kept(self) -> None:
+        encoder = _encoder()
+        module = _part_tokens(encoder, num_tiles=5)
+        images = _images()
+        encoder(images)
+
+        features, _ = module(images)
+
+        assert int((_tile_energy(features) > 0).sum()) == 2 * 5
+
+    def test_zoom_below_two_is_an_error(self) -> None:
+        with pytest.raises(ValueError, match="zoom"):
+            PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, tile=TILE, zoom=1)
+
+
 class TestPartTokenTargets:
     """The scorer's per-token targets."""
 

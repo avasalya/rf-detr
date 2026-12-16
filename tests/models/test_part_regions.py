@@ -66,9 +66,10 @@ def _transformer(regions: list[list[int]] | None, **overrides: Any) -> Transform
     return transformer.eval()
 
 
-def _transformer_pair(**overrides: Any) -> tuple[Transformer, Transformer]:
+def _transformer_pair(opened: bool = True, **overrides: Any) -> tuple[Transformer, Transformer]:
     """``(without, with part regions)`` holding the same weights everywhere else, and the same random keypoint head
-    on the decoder with regions (LWDETR injects its own there).
+    on the decoder with regions (LWDETR injects its own there). ``opened`` sets ``part_region_mix`` to 1 (the part
+    tokens read around their part box); else it keeps its start value 0 (they read the person box).
 
     Examples:
         >>> plain, regions = _transformer_pair()
@@ -81,7 +82,13 @@ def _transformer_pair(**overrides: Any) -> tuple[Transformer, Transformer]:
     incompatible = regions.load_state_dict(plain.state_dict(), strict=False)
     assert not incompatible.unexpected_keys
     assert incompatible.missing_keys
-    assert all(key.startswith("decoder.part_region_pos_head.") for key in incompatible.missing_keys)
+    assert all(
+        key.startswith("decoder.part_region_pos_head.") or key == "decoder.part_region_mix"
+        for key in incompatible.missing_keys
+    )
+    if opened:
+        with torch.no_grad():
+            regions.decoder.part_region_mix.fill_(1.0)
     torch.manual_seed(5)
     object.__setattr__(regions.decoder, "_keypoint_head", MLP(HIDDEN, HIDDEN, 8, 3))
     return plain, regions
@@ -152,11 +159,24 @@ class TestPartRegionReferences:
         torch.testing.assert_close(scaled[0], plain[0])
         torch.testing.assert_close(scaled[1], plain[1] * ratios[1, 0])
 
-    def test_boxes_carry_no_gradient(self) -> None:
-        """The boxes are anchors: no gradient flows from a layer's read position into the layer before."""
+    def test_boxes_carry_no_gradient_to_the_tokens(self) -> None:
+        """The boxes are anchors: no gradient flows from a layer's read position into the layer before; it reaches
+        ``part_region_mix`` only."""
         decoder, tokens, boxes = self._decoder_and_tokens()
-        reference, _, _ = decoder._part_region_references(tokens.requires_grad_(), boxes, None)
-        assert not reference.requires_grad
+        tokens.requires_grad_()
+        reference, _, _ = decoder._part_region_references(tokens, boxes, None)
+        reference.sum().backward()
+        assert tokens.grad is None
+        assert decoder.part_region_mix.grad is not None
+
+    def test_closed_mix_reads_the_person_box(self) -> None:
+        """At its start value 0 ``part_region_mix`` keeps every token on the person box."""
+        decoder = _transformer_pair(opened=False)[1].decoder
+        _, tokens, boxes = self._decoder_and_tokens()
+        with torch.no_grad():
+            reference, _, _ = decoder._part_region_references(tokens, boxes, None)
+        reference = reference.reshape(2, NUM_QUERIES, NUM_KEYPOINTS, 4)
+        torch.testing.assert_close(reference, boxes[:, :, None].expand(2, NUM_QUERIES, NUM_KEYPOINTS, 4))
 
     def test_positional_query_starts_at_zero(self) -> None:
         """Before training the part box adds nothing to the tokens' positional queries."""
@@ -232,6 +252,16 @@ class TestTransformerPartRegions:
             expected = plain(*arguments, cross_attn_srcs=None)[KEYPOINT_TOKENS]
             actual = regions(*arguments, cross_attn_srcs=None)[KEYPOINT_TOKENS]
         assert torch.equal(actual[0], expected[0])
+
+    def test_start_state_is_the_model_without_regions(self) -> None:
+        """``part_region_mix`` 0 and the positional head at zero: every layer's tokens equal the model without
+        regions (the model starts as the one it is loaded from)."""
+        plain, regions = _transformer_pair(opened=False)
+        arguments, _ = _inputs(padded=True)
+        with torch.no_grad():
+            expected = plain(*arguments, cross_attn_srcs=None)[KEYPOINT_TOKENS]
+            actual = regions(*arguments, cross_attn_srcs=None)[KEYPOINT_TOKENS]
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
 
     def test_second_layer_reads_around_the_part_boxes(self) -> None:
         """With equal weights the second layer's part tokens differ: they read around their part box."""
@@ -563,30 +593,22 @@ class TestModelPartRegions:
         assert torch.equal(routed["pred_keypoints"][..., 7], plain["pred_keypoints"][..., 7])
         assert torch.equal(routed["pred_boxes"], plain["pred_boxes"])
 
-    def test_untrained_part_keypoints_sit_at_the_part_box_centres(self) -> None:
-        """Region head at zero: x, y = person box centre + frame offset * person box size; the other channels are
-        the keypoint head's."""
-        plain, routed, model, _ = _region_pair(trained=False)
-        person = model.transformer.return_value[1][-1][:, :, None]  # [B, N, 1, 4]
-        frames = _region_frames()[-1]
-        centres = person[..., :2] + frames[..., :2] * person[..., 2:]
-        torch.testing.assert_close(routed["pred_keypoints"][:, :, PART_KEYPOINTS, :2], centres[:, :, PART_KEYPOINTS])
-        torch.testing.assert_close(
-            routed["pred_keypoints"][:, :, PART_KEYPOINTS, 2:], plain["pred_keypoints"][:, :, PART_KEYPOINTS, 2:]
-        )
+    def test_untrained_part_keypoints_are_the_keypoint_heads(self) -> None:
+        """Region head at zero: every output equals the model without regions (the start is the loaded model)."""
+        plain, routed, _, _ = _region_pair(trained=False)
+        torch.testing.assert_close(routed["pred_keypoints"], plain["pred_keypoints"])
 
-    def test_trained_part_keypoints_are_decoded_in_the_part_box(self) -> None:
-        """x, y = part box centre + region head output * part box size; channels 2-6 = keypoint head + region
-        head."""
+    def test_trained_part_keypoints_are_corrected_in_part_box_units(self) -> None:
+        """x, y = keypoint head's keypoint + region head output * part box size; channels 2-6 = keypoint head +
+        region head."""
         plain, routed, model, tokens = _region_pair(trained=True)
         assert model.part_region_embed is not None
         with torch.no_grad():
             region = model.part_region_embed(tokens[-1])  # [B, N, K, 8]
         person = model.transformer.return_value[1][-1][:, :, None]
         frames = _region_frames()[-1]
-        centres = person[..., :2] + frames[..., :2] * person[..., 2:]
         sizes = frames[..., 2:] * person[..., 2:]
-        expected_xy = centres + region[..., :2] * sizes
+        expected_xy = plain["pred_keypoints"][..., :2] + region[..., :2] * sizes
         torch.testing.assert_close(
             routed["pred_keypoints"][:, :, PART_KEYPOINTS, :2], expected_xy[:, :, PART_KEYPOINTS], atol=1e-5, rtol=1e-4
         )
@@ -712,6 +734,21 @@ class TestModelPartRegionUnits:
         torch.testing.assert_close(part[..., :2], centres + region[..., :2] * sizes, atol=1e-5, rtol=1e-4)
         torch.testing.assert_close(part[..., 2:7], base[..., 2:7] + region[..., 2:7], atol=1e-5, rtol=1e-4)
         torch.testing.assert_close(part[..., 7], base[..., 7], atol=1e-5, rtol=1e-4)
+
+    def test_template_moves_every_unit_keypoint(self) -> None:
+        """``part_unit_template`` (zero at start) is the reference of a unit's keypoints in box-size units, and the
+        units' loss trains it."""
+        model, _ = _region_model(regions=True, units=True)
+        assert model.part_unit_template is not None
+        with torch.no_grad():
+            model.part_unit_template[2:4] = torch.tensor([[0.25, -0.5], [-0.25, 0.5]])
+        predictions = model.train()(SAMPLES, _unit_targets())["part_units"]["pred_keypoints"]
+        centres = torch.tensor([[0.3, 0.25], [0.75, 0.6]])[None, :, None, :]
+        sizes = torch.tensor([[0.2, 0.1], [0.3, 0.2]])[None, :, None, :]
+        expected = centres + model.part_unit_template[2:4][None, None].detach() * sizes
+        torch.testing.assert_close(predictions[:, :, 2:4, :2], expected)
+        predictions[:, :, 2:4, :2].sum().backward()
+        assert model.part_unit_template.grad is not None and bool(model.part_unit_template.grad[2:4].abs().sum() > 0)
 
     def test_keypoints_outside_the_part_are_zero(self) -> None:
         """A unit predicts its own part only."""

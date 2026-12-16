@@ -312,6 +312,7 @@ class Transformer(nn.Module):
         keypoint_part_anchor_units: bool = False,
         keypoint_part_fine_stride: int = 0,
         keypoint_fine_stride: int = 0,
+        keypoint_fine_guided: bool = False,
         keypoint_part_regions: Sequence[Sequence[int]] | None = None,
     ) -> None:
         super().__init__()
@@ -535,7 +536,7 @@ class Transformer(nn.Module):
                 raise ValueError("keypoint_fine_stride needs lite_refpoint_refine=True")
             if num_feature_levels != 1:
                 raise ValueError("keypoint_fine_stride needs a single feature level (num_feature_levels=1)")
-            self.kp_fine_map = PartFineMap(d_model, int(keypoint_fine_stride))
+            self.kp_fine_map = PartFineMap(d_model, int(keypoint_fine_stride), guided=bool(keypoint_fine_guided))
 
         self._export = False
         self._cuda_graph_spatial_shapes: dict[tuple[torch.device, tuple[tuple[int, int], ...]], Tensor] | None = None
@@ -1553,6 +1554,11 @@ class TransformerDecoder(nn.Module):
                 region_index[start:end] = index
             self._part_region_group_index: Tensor
             self.register_buffer("_part_region_group_index", region_index, persistent=False)
+            # Per part, how far a token's read moves from the person box to its part box (0 = the person box, the
+            # model without part regions; 1 = the part box), clamped to [0, 1]. Starts at 0: the model starts as the
+            # one it is loaded from; the read moves to the part box as training finds it helps (its gradient comes
+            # through the read positions of the deformable attention).
+            self.part_region_mix = nn.Parameter(torch.zeros(len(groups)))
         self.kp_ref_point_head: MLP | None = None
         if enable_keypoint_processing and keypoint_decoder == "detrpose":
             # Sine(xy) of each keypoint / pose-centre reference -> positional query, as in DETRPose.
@@ -1685,6 +1691,10 @@ class TransformerDecoder(nn.Module):
         frames = torch.where(
             in_part[:, None].expand_as(frames), frames, frames.new_tensor([0.0, 0.0, 1.0, 1.0]).expand_as(frames)
         )
+        # Where the tokens read: from the person box towards the part box by the part's ``part_region_mix``.
+        mix = self.part_region_mix.clamp(0.0, 1.0).to(token_boxes.dtype)
+        mix = torch.cat([mix, mix.new_zeros(1)])[self._part_region_group_index]  # [K]
+        token_boxes = person + mix[:, None] * (token_boxes - person)
         group_boxes = token_boxes[:, :, [start for start, _ in self.part_region_groups]]  # [B, N, G, 4]
         if ratios is None:
             token_reference = token_boxes[:, :, :, None, :]
@@ -2871,6 +2881,7 @@ def build_transformer(args: BuilderArgs) -> Transformer:
         keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
         keypoint_part_fine_stride=getattr(args, "keypoint_part_fine_stride", 0),
         keypoint_fine_stride=getattr(args, "keypoint_fine_stride", 0),
+        keypoint_fine_guided=getattr(args, "keypoint_fine_guided", False),
     )
 
 

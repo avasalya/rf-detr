@@ -15,9 +15,10 @@ tiles gets the finer tokens, and only a few encoder blocks run them:
   this loss changes no other weight.
 * tiles: the image is cut into tiles of ``tile`` x ``tile`` tokens; the ``num_tiles`` best-scored tiles are kept
   (in training a tile with a labelled part ranks above every tile without one).
-* tokens: a tile is enlarged 2x and embedded by the encoder's own patch embedding (the same as a patch embedding of
-  half the patch size whose kernel is the trained one resized, see "FlexiViT: One Model for All Patch Sizes",
-  https://arxiv.org/abs/2212.08013), and added to the tile's current tokens resized 2x. No new embedding weights.
+* tokens: a tile is enlarged ``zoom`` x (2 or 3) and embedded by the encoder's own patch embedding (the same as a
+  patch embedding of 1 / ``zoom`` the patch size whose kernel is the trained one resized, see "FlexiViT: One Model
+  for All Patch Sizes", https://arxiv.org/abs/2212.08013), and added to the tile's current tokens resized ``zoom`` x.
+  No new embedding weights.
 * blocks: the tokens of a tile, with the class / register tokens of its attention window, run the given encoder
   blocks (the encoder's own weights) as one sequence per tile.
 * output: a normalisation and a linear layer whose weights start at zero map the result to the decoder width; it is
@@ -105,10 +106,12 @@ class PartTokens(nn.Module):
         num_tiles: Tiles kept per image. 8 covers the parts of 90% of the COCO-WholeBody val images that have any
             (7 parts at the 90th percentile).
         tile: Side of a tile in tokens. 4 tokens = 48 px at patch 12: above the median hand (36 px) and face (46 px).
+        zoom: Enlargement of a tile before the patch embedding: ``zoom`` x ``zoom`` part tokens per patch token (2 =
+            patch 6, 3 = patch 4, the keypoint fine map's stride 4 at patch 12).
 
     Raises:
-        ValueError: If ``blocks`` is empty or not a run of neighbouring blocks, or a tile is no whole number of
-            fine-map cells.
+        ValueError: If ``blocks`` is empty or not a run of neighbouring blocks, a tile is no whole number of
+            fine-map cells, or ``zoom`` < 2.
     """
 
     def __init__(
@@ -120,6 +123,7 @@ class PartTokens(nn.Module):
         fine_stride: int,
         num_tiles: int = 8,
         tile: int = 4,
+        zoom: int = 2,
     ) -> None:
         super().__init__()
         self.blocks = [int(block) for block in blocks]
@@ -129,6 +133,9 @@ class PartTokens(nn.Module):
             raise ValueError(
                 f"part tokens: a tile of {tile * patch_size} px is no whole number of stride-{fine_stride} cells"
             )
+        if zoom < 2:
+            raise ValueError(f"part tokens: zoom must be at least 2, got {zoom}")
+        self.zoom = int(zoom)
         self.patch_size = patch_size
         self.num_tiles = num_tiles
         self.tile = tile
@@ -217,15 +224,17 @@ class PartTokens(nn.Module):
         kept = min(self.num_tiles, rows * columns)
         index = tile_scores.topk(kept, dim=1).indices  # [B, K]
 
-        # Fine tokens of a tile: its current tokens resized 2x + the tile enlarged 2x through the patch embedding.
+        # Fine tokens of a tile: its current tokens resized ``zoom`` x + the tile enlarged ``zoom`` x through the patch
+        # embedding.
+        zoom = self.zoom
         coarse = self._tiles(grid, tile, index).reshape(batch * kept, tile, tile, dim).permute(0, 3, 1, 2)
-        coarse = F.interpolate(coarse, scale_factor=2, mode="bilinear", align_corners=False)
+        coarse = F.interpolate(coarse, scale_factor=zoom, mode="bilinear", align_corners=False)
         pixels = self._tiles(images.permute(0, 2, 3, 1), tile * self.patch_size, index)
         pixels = pixels.reshape(batch * kept, tile * self.patch_size, tile * self.patch_size, 3).permute(0, 3, 1, 2)
-        pixels = F.interpolate(pixels, scale_factor=2, mode="bilinear", align_corners=False)
+        pixels = F.interpolate(pixels, scale_factor=zoom, mode="bilinear", align_corners=False)
         patch_embeddings = encoder.embeddings.patch_embeddings
         detail = patch_embeddings(pixels.to(dtype=patch_embeddings.projection.weight.dtype))
-        fine = coarse.flatten(2).transpose(1, 2) + detail.to(coarse.dtype)  # [B * K, (2 * tile)^2, C]
+        fine = coarse.flatten(2).transpose(1, 2) + detail.to(coarse.dtype)  # [B * K, (zoom * tile)^2, C]
 
         # The class / register tokens of the attention window a tile lies in.
         tile_row = torch.div(index, columns, rounding_mode="floor")
@@ -239,11 +248,12 @@ class PartTokens(nn.Module):
             sequence = encoder.encoder.layer[block](sequence, False, False)[0]
         self._hidden = None
 
-        side = 2 * tile
+        side = zoom * tile
         output = self.proj(self.norm(sequence[:, prefix_len:]))
         output = output.transpose(1, 2).reshape(batch * kept, self.out_dim, side, side)
         cells = self.cells
-        output = F.interpolate(output, size=(cells, cells), mode="bilinear", align_corners=False)
+        if side != cells:
+            output = F.interpolate(output, size=(cells, cells), mode="bilinear", align_corners=False)
         output = output.reshape(batch, kept, self.out_dim * cells * cells)
         features = output.new_zeros(batch, rows * columns, self.out_dim * cells * cells)
         features = features.scatter(1, index[:, :, None].expand(-1, -1, output.shape[-1]), output)

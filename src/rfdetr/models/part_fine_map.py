@@ -44,9 +44,11 @@ class PartFineMap(nn.Module):
         stride: Stride of the output with respect to the image, 8 or 4.
         inplanes: Channels of the stride-4 detail map (stride 8 has twice as many). 32 is the value "Real-Time Object
             Detection Meets DINOv3" uses with a ViT-S backbone (DEIMv2-L, ``conv_inplane``).
+        guided: Upsample the semantic map with a trainable guided filter whose guide is the detail map, in place of
+            bilinear interpolation alone (``_guided``). Starts off (``guide_gate`` = 0): the output is then unchanged.
     """
 
-    def __init__(self, dim: int, stride: int, inplanes: int = 32) -> None:
+    def __init__(self, dim: int, stride: int, inplanes: int = 32, guided: bool = False) -> None:
         super().__init__()
         if stride not in PART_FINE_STRIDES:
             raise ValueError(f"part fine map: stride must be one of {PART_FINE_STRIDES}, got {stride}")
@@ -70,6 +72,25 @@ class PartFineMap(nn.Module):
             )
         self.fuse = nn.Conv2d(dim + detail_dim, dim, kernel_size=1, bias=False)
         self.reset_fusion()
+        # Guided upsampling, after the ConvGuidedFilter of "Fast End-to-End Trainable Guided Filter" (CVPR 2018,
+        # https://arxiv.org/abs/1803.05619, code github.com/wuhuikai/DeepGuidedFilter): the guide is the detail map
+        # mapped to the semantic channels; ``guide_a`` is their ``conv_a`` (1x1 convolutions 2C -> 32 -> 32 -> C with
+        # batch norm and ReLU) that turns the local covariance and variance into the slope A.
+        self.guide: nn.Conv2d | None = None
+        self.guide_a: nn.Sequential | None = None
+        self.guide_gate: nn.Parameter | None = None
+        if guided:
+            self.guide = nn.Conv2d(detail_dim, dim, kernel_size=1, bias=False)
+            self.guide_a = nn.Sequential(
+                nn.Conv2d(2 * dim, 32, kernel_size=1, bias=False),
+                nn.SyncBatchNorm(32),
+                nn.ReLU(),
+                nn.Conv2d(32, 32, kernel_size=1, bias=False),
+                nn.SyncBatchNorm(32),
+                nn.ReLU(),
+                nn.Conv2d(32, dim, kernel_size=1, bias=False),
+            )
+            self.guide_gate = nn.Parameter(torch.zeros(dim))
         self._export = False
 
     def export(self) -> None:
@@ -109,7 +130,42 @@ class PartFineMap(nn.Module):
         else:
             size = (detail.shape[-2], detail.shape[-1])
         resized = F.interpolate(semantic, size=size, mode="bilinear", align_corners=False)
+        if self.guide_gate is not None:
+            guided = self._guided(semantic, detail, size).to(resized.dtype)
+            resized = resized + self.guide_gate.to(resized.dtype)[None, :, None, None] * (guided - resized)
         return self.fuse(torch.cat([resized, detail.to(resized.dtype)], dim=1))
+
+    def _guided(self, semantic: Tensor, detail: Tensor, size: tuple[int, int]) -> Tensor:
+        """The semantic map upsampled to ``size`` by the trainable guided filter, in float32.
+
+        On the semantic grid, per channel and in every 3 x 3 window (radius 1, the code's default; at stride 12 a
+        window spans 36 px, the median hand width at 672 px): A = ``guide_a``(covariance of guide and semantic map,
+        variance of the guide), b = mean of the map - A * mean of the guide. A and b are resized to ``size`` and the
+        output is A * guide + b: the map follows the edges of the full-resolution guide. Two differences from the
+        code: the window mean is a fixed average (their box filter is a learnable convolution that starts as one),
+        and the resize uses ``align_corners=False`` as the bilinear path here.
+        """
+        assert self.guide is not None and self.guide_a is not None
+        guide = self.guide(detail).float()  # [B, C, Hf, Wf]
+        low = semantic.float()
+        height, width = int(low.shape[-2]), int(low.shape[-1])
+        factor_h, factor_w = int(guide.shape[-2]) // height, int(guide.shape[-1]) // width
+        if factor_h == factor_w and factor_h * height == guide.shape[-2] and factor_w * width == guide.shape[-1]:
+            guide_low = F.avg_pool2d(guide, factor_h)
+        else:
+            guide_low = F.adaptive_avg_pool2d(guide, (height, width))
+
+        def mean(values: Tensor) -> Tensor:
+            return F.avg_pool2d(values, 3, stride=1, padding=1, count_include_pad=False)
+
+        mean_guide, mean_low = mean(guide_low), mean(low)
+        covariance = mean(guide_low * low) - mean_guide * mean_low
+        variance = mean(guide_low * guide_low) - mean_guide * mean_guide
+        slope = self.guide_a(torch.cat([covariance, variance], dim=1)).float()
+        offset = mean_low - slope * mean_guide
+        slope = F.interpolate(slope, size=size, mode="bilinear", align_corners=False)
+        offset = F.interpolate(offset, size=size, mode="bilinear", align_corners=False)
+        return slope * guide + offset
 
 
 class PartMemory(NamedTuple):

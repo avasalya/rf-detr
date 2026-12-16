@@ -60,6 +60,9 @@ class BuilderArgs(Protocol):
     keypoint_fine_stride: int
     keypoint_part_regions: list[list[int]]
     keypoint_part_tokens: list[int]
+    keypoint_part_token_tiles: int
+    keypoint_part_token_zoom: int
+    keypoint_fine_guided: bool
     keypoint_part_branch_freeze: bool
     keypoint_part_branch_tune_blocks: list[int] | None
     dual_projector: bool

@@ -845,6 +845,14 @@ class ModelConfig(BaseConfig):
     # also run finer tokens of the 8 best-scored face / hand tiles; the result is added to the keypoint fine map
     # (rfdetr.models.part_tokens). Empty = off.
     keypoint_part_tokens: list[int] = Field(default_factory=list)
+    # Part tokens: tiles kept per image (8 = the parts of 90% of the COCO-WholeBody val images with any, 16 = 99%)
+    # and the enlargement of a tile (2 = patch 6, 3 = patch 4 at patch 12).
+    keypoint_part_token_tiles: int = Field(default=8, ge=1)
+    keypoint_part_token_zoom: Literal[2, 3] = 2
+    # Keypoint fine map: upsample the map the keypoint tokens read with a trainable guided filter guided by the
+    # image convolutions, in place of bilinear interpolation alone ("Fast End-to-End Trainable Guided Filter",
+    # https://arxiv.org/abs/1803.05619). Starts as the plain fine map. Needs keypoint_fine_stride.
+    keypoint_fine_guided: bool = False
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -894,6 +902,8 @@ class ModelConfig(BaseConfig):
             raise ValueError("keypoint_part_regions cannot be combined with keypoint_part_branch.")
         if self.keypoint_part_tokens and not (self.keypoint_part_regions and self.keypoint_fine_stride):
             raise ValueError("keypoint_part_tokens needs keypoint_part_regions and keypoint_fine_stride.")
+        if self.keypoint_fine_guided and not self.keypoint_fine_stride:
+            raise ValueError("keypoint_fine_guided needs keypoint_fine_stride.")
         if self.keypoint_fine_stride and self.keypoint_part_branch and self.keypoint_part_branch_freeze:
             raise ValueError(
                 "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False (the keypoint "

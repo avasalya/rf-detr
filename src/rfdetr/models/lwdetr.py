@@ -175,6 +175,8 @@ class LWDETR(nn.Module):
         keypoint_part_branch_freeze: bool = True,
         keypoint_part_branch_tune_blocks: list[int] | None = None,
         keypoint_part_tokens: list[int] | None = None,
+        keypoint_part_token_tiles: int = 8,
+        keypoint_part_token_zoom: int = 2,
     ) -> None:
         """Initializes the model.
 
@@ -300,6 +302,7 @@ class LWDETR(nn.Module):
         # person-relative output in every layer: the part boxes are computed from it, so it keeps its loss
         # (``pred_keypoints_base``) and the matcher reads it (``pred_keypoints_match``).
         self.part_region_embed: MLP | None = None
+        self.part_unit_template: nn.Parameter | None = None
         if self.keypoint_part_regions:
             assert self.keypoint_embed is not None
             self.part_region_embed = copy.deepcopy(self.keypoint_embed)
@@ -327,6 +330,10 @@ class LWDETR(nn.Module):
                 "keypoint_part_anchor_units needs keypoint_part_anchors or keypoint_part_regions and a transformer "
                 "with part units"
             )
+        if self.keypoint_part_anchor_units and self.keypoint_part_regions:
+            # Part regions: the mean position of every keypoint in its part box, the reference of a unit's keypoints
+            # (``_part_region_unit_outputs``); in box-size units from the box centre, zero at start.
+            self.part_unit_template = nn.Parameter(torch.zeros(sum(self.num_keypoints_per_class), 2))
         # Box output (keypoint_part_anchor_box_output): a person's branch keypoints are decoded as a part unit's,
         # ``part box centre + head output * part box size`` with the other channels the head output itself. The head
         # then computes one function for people and for part units. The untrained branch (last layer zero) outputs
@@ -361,6 +368,8 @@ class LWDETR(nn.Module):
                 list(keypoint_part_tokens),
                 int(encoder.config.patch_size),
                 self.keypoint_fine_stride,
+                num_tiles=int(keypoint_part_token_tiles),
+                zoom=int(keypoint_part_token_zoom),
             )
             self.part_tokens.bind(encoder)
         # keypoint_part_branch_freeze (default): only the part branch trains. False: the whole model trains with the
@@ -525,14 +534,16 @@ class LWDETR(nn.Module):
         }
 
     def _part_region_delta(self, keypoint_hs: Tensor, frames: Tensor) -> tuple[Tensor, Tensor]:
-        """Part regions: the keypoint head's output with the in-box part keypoints routed in.
+        """Part regions: the keypoint head's output with the part keypoints' in-box correction added.
 
         ``keypoint_hs`` is ``[L, B, N, K, C]`` (every layer) or ``[B, N, K, C]`` (export: the last layer); ``frames``
-        has the same leading shape with 4 channels: the box every token read, relative to its person box
+        has the same leading shape with 4 channels: the part box relative to its person box
         (``TransformerDecoder._part_region_references``). For a part keypoint of a layer after the first, x, y become
-        ``frame offset + region head output * frame size`` (decoded against the person box by the caller, that is
-        ``part box centre + output * part box size``), and channels 2-6 the keypoint head's (detached) plus the region
-        head's. Every other value is the keypoint head's own.
+        ``keypoint head x, y (detached) + region head output * frame size`` (decoded against the person box by the
+        caller: the keypoint head's keypoint + output * part box size), and channels 2-6 the keypoint head's
+        (detached) plus the region head's. Every other value is the keypoint head's own. The region head starts at
+        zero, so the output starts as the keypoint head's: a correction of the previous estimate, as the iterative
+        box refinement of "Deformable DETR" (https://arxiv.org/abs/2010.04159).
 
         Returns:
             ``(delta, base)``: ``[..., K, 8]`` person-relative head outputs with the parts routed in, and the keypoint
@@ -543,7 +554,8 @@ class LWDETR(nn.Module):
         region = torch.nan_to_num(cast(Tensor, self.part_region_embed(keypoint_hs)), nan=0.0, posinf=0.0, neginf=0.0)
         frames = frames.to(base.dtype)
         routed = torch.cat(
-            [frames[..., :2] + region[..., :2] * frames[..., 2:], base[..., 2:].detach() + region[..., 2:]], dim=-1
+            [base[..., :2].detach() + region[..., :2] * frames[..., 2:], base[..., 2:].detach() + region[..., 2:]],
+            dim=-1,
         )
         return torch.where(self._part_region_layer_route(keypoint_hs), routed, base), base
 
@@ -607,8 +619,11 @@ class LWDETR(nn.Module):
             boxes = boxes.to(region.dtype)
             centre = boxes[None, :, :, None, :2]
             size = boxes[None, :, :, None, 2:]
+            # A unit has no person and so no keypoint-head estimate to correct: its reference is the unit box centre
+            # plus a learned mean position of each keypoint in its part box (``part_unit_template``, zero at start).
+            template = self.part_unit_template[start:end].to(region.dtype)  # type: ignore[index]
             routed = torch.cat(
-                [centre + region[..., :2] * size, base[..., 2:].detach() + region[..., 2:]], dim=-1
+                [centre + (template + region[..., :2]) * size, base[..., 2:].detach() + region[..., 2:]], dim=-1
             )
             part = torch.where(self._part_region_route[start:end], routed, base)  # [L - 1, B, M, K_part, 8]
             part = part[:, valid]  # [L - 1, U_part, K_part, 8]
@@ -1738,6 +1753,8 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         keypoint_part_anchors=getattr(args, "keypoint_part_anchors", None),
         keypoint_part_regions=getattr(args, "keypoint_part_regions", None),
         keypoint_part_tokens=getattr(args, "keypoint_part_tokens", None),
+        keypoint_part_token_tiles=getattr(args, "keypoint_part_token_tiles", 8),
+        keypoint_part_token_zoom=getattr(args, "keypoint_part_token_zoom", 2),
         keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
         keypoint_part_anchor_noise=getattr(args, "keypoint_part_anchor_noise", 0.4),
         keypoint_part_anchor_box_output=getattr(args, "keypoint_part_anchor_box_output", False),

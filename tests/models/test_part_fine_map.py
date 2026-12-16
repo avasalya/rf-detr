@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import nn
 
+from rfdetr.config import RFDETRKeypointPreviewConfig
 from rfdetr.models.lwdetr import LWDETR
 from rfdetr.models.math import MLP
 from rfdetr.models.part_fine_map import PartFineMap
@@ -184,6 +185,82 @@ class TestPartFineMap:
         assert names
         assert all(LWDETR.is_part_fine_parameter(name) and LWDETR.is_part_branch_parameter(name) for name in names)
         assert not any(LWDETR.is_part_anchor_parameter(name) or LWDETR.is_part_unit_parameter(name) for name in names)
+
+
+def _guided(gate: float = 0.0) -> PartFineMap:
+    """Stride-4 fine map with the guided upsampling, in eval mode, its gate set to ``gate``.
+
+    Examples:
+        >>> _guided().guide_gate.abs().sum().item()
+        0.0
+    """
+    torch.manual_seed(0)
+    module = PartFineMap(HIDDEN, 4, inplanes=4, guided=True).eval()
+    with torch.no_grad():
+        module.guide_gate.fill_(gate)
+    return module
+
+
+class TestGuidedFineMap:
+    """``guided=True``: the frozen map is upsampled by a trainable guided filter whose guide is the detail map."""
+
+    def test_start_state_is_the_frozen_map_resized(self) -> None:
+        """The gate starts at zero: the output is the plain fine map's."""
+        module = _guided()
+        semantic = torch.randn(2, HIDDEN, 4, 4)
+        with torch.no_grad():
+            fine = module(torch.randn(2, 3, IMAGE, IMAGE), semantic)
+        expected = F.interpolate(semantic, size=fine.shape[-2:], mode="bilinear", align_corners=False)
+        torch.testing.assert_close(fine, expected)
+
+    def test_gate_is_trained_from_the_start(self) -> None:
+        """A loss reaches the gate while it is zero."""
+        module = _guided()
+        module(torch.randn(2, 3, IMAGE, IMAGE), torch.randn(2, HIDDEN, 4, 4)).square().sum().backward()
+        assert module.guide_gate.grad is not None and bool(module.guide_gate.grad.abs().sum() > 0)
+
+    def test_zero_slope_gives_the_window_mean_resized(self) -> None:
+        """With A = 0 the filter's output is b = the 3 x 3 window mean of the frozen map, resized."""
+        module = _guided(gate=1.0)
+        with torch.no_grad():
+            module.guide_a[-1].weight.zero_()
+            semantic = torch.randn(2, HIDDEN, 4, 4)
+            fine = module(torch.randn(2, 3, IMAGE, IMAGE), semantic)
+        mean = F.avg_pool2d(semantic, 3, stride=1, padding=1, count_include_pad=False)
+        expected = F.interpolate(mean, size=fine.shape[-2:], mode="bilinear", align_corners=False)
+        torch.testing.assert_close(fine, expected)
+
+    def test_open_gate_trains_the_guide_and_the_slope(self) -> None:
+        """Once the gate is open the image reaches the output through the guide, and both are trained."""
+        module = _guided(gate=1.0)
+        image, semantic = torch.randn(2, 3, IMAGE, IMAGE), torch.randn(2, HIDDEN, 4, 4)
+        with torch.no_grad():
+            other = module(torch.randn(2, 3, IMAGE, IMAGE), semantic)
+        fine = module(image, semantic)
+        assert not torch.allclose(fine, other)
+        fine.square().sum().backward()
+        for weight in (module.guide.weight, module.guide_a[0].weight, module.stem[0].weight):
+            assert weight.grad is not None and bool(weight.grad.abs().sum() > 0)
+
+    def test_export_mode_gives_the_same_map(self) -> None:
+        """``export()`` does not change the values."""
+        module = _guided(gate=1.0)
+        with torch.no_grad():
+            image, semantic = torch.randn(1, 3, IMAGE, IMAGE), torch.randn(1, HIDDEN, 4, 4)
+            eager = module(image, semantic)
+            module.export()
+            exported = module(image, semantic)
+        assert torch.equal(exported, eager)
+
+    def test_off_by_default(self) -> None:
+        """Without ``guided`` the module has no guided-filter weights."""
+        module = PartFineMap(HIDDEN, 4, inplanes=4)
+        assert module.guide is None and module.guide_gate is None
+
+    def test_config_needs_the_fine_map(self) -> None:
+        """``keypoint_fine_guided`` without ``keypoint_fine_stride`` is rejected."""
+        with pytest.raises(ValueError, match="keypoint_fine_guided needs"):
+            RFDETRKeypointPreviewConfig(pretrain_weights=None, keypoint_fine_guided=True)
 
 
 class TestTransformerPartFineMap:

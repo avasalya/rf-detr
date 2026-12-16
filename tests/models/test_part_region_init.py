@@ -87,15 +87,16 @@ class TestTransplantPartRegionWeights:
                 model.part_region_embed.layers[layer].weight, source[f"part_keypoint_embed.layers.{layer}.weight"]
             )
 
-    def test_last_layer_keeps_x_y_and_zeroes_the_other_outputs(self) -> None:
+    def test_last_layers_start_at_zero(self) -> None:
+        """The in-box head and the positional query add nothing at the start: the model is the loaded one."""
         model, source = _target(), _source()
 
         transplant_part_region_weights(model, source)
 
         last = model.part_region_embed.layers[2]
-        torch.testing.assert_close(last.weight[:2], source["part_keypoint_embed.layers.2.weight"][:2])
-        torch.testing.assert_close(last.bias[:2], source["part_keypoint_embed.layers.2.bias"][:2])
-        assert not last.weight[2:].any() and not last.bias[2:].any()
+        assert not last.weight.any() and not last.bias.any()
+        position = model.transformer.decoder.part_region_pos_head.layers[1]
+        assert not position.weight.any() and not position.bias.any()
 
     def test_positional_query_no_person_token_and_stem_are_copied(self) -> None:
         model, source = _target(), _source()
@@ -104,8 +105,8 @@ class TestTransplantPartRegionWeights:
 
         state = model.state_dict()
         torch.testing.assert_close(
-            state["transformer.decoder.part_region_pos_head.layers.1.weight"],
-            source["transformer.decoder.part_anchor_pos_head.layers.1.weight"],
+            state["transformer.decoder.part_region_pos_head.layers.0.weight"],
+            source["transformer.decoder.part_anchor_pos_head.layers.0.weight"],
         )
         torch.testing.assert_close(
             state["transformer.part_unit_no_person"], source["transformer.part_unit_no_person"]
