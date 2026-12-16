@@ -853,6 +853,26 @@ class TestModelPartUnits:
         assert "part_units" not in out
         assert "part_unit_boxes" not in transformer.call_args.kwargs
 
+    def test_units_in_eval_mode_when_switched_on(self) -> None:
+        """``part_units_in_eval``: an eval-mode forward with targets runs the units on the exact part boxes."""
+        model, transformer, _ = _unit_model(trained_branch=False)
+        model.keypoint_part_anchor_noise = 0.4
+        model.part_units_in_eval = True
+        with torch.no_grad():
+            out = model.eval()(torch.ones(2, 3, 8, 8), _unit_targets())
+        boxes = transformer.call_args.kwargs["part_unit_boxes"]
+        torch.testing.assert_close(boxes[0][:, 0], torch.tensor([[0.3, 0.25, 0.2, 0.1], [0.75, 0.6, 0.3, 0.2]]))
+        assert out["part_units"]["pred_keypoints"].shape == (2, 2, NUM_KEYPOINTS, 8)
+
+    def test_units_in_eval_mode_need_targets(self) -> None:
+        """``part_units_in_eval`` without targets: the plain eval forward, no units."""
+        model, transformer, _ = _unit_model(trained_branch=False)
+        model.part_units_in_eval = True
+        with torch.no_grad():
+            out = model.eval()(torch.ones(2, 3, 8, 8))
+        assert "part_units" not in out
+        assert "part_unit_boxes" not in transformer.call_args.kwargs
+
     def test_unit_boxes_are_the_targets_part_boxes(self) -> None:
         """The transformer receives the tight boxes of the labelled parts (noise is off in this model)."""
         model, transformer, _ = _unit_model(trained_branch=False)

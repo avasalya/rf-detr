@@ -282,6 +282,9 @@ class LWDETR(nn.Module):
         # A unit's keypoints are ``box centre + correction * box size``; the box carries DN-DETR box noise.
         self.keypoint_part_anchor_units = bool(keypoint_part_anchor_units)
         self.keypoint_part_anchor_noise = float(keypoint_part_anchor_noise)
+        # Evaluation of the part units (COMET3D scripts/evaluate_zoom_gain.py): when set on the built model, an
+        # eval-mode forward with targets also runs the units, on the exact ground-truth part boxes (no box noise).
+        self.part_units_in_eval = False
         if self.keypoint_part_anchor_units and not (
             self.keypoint_part_anchors and getattr(self.transformer, "keypoint_part_anchor_units", False)
         ):
@@ -871,12 +874,13 @@ class LWDETR(nn.Module):
                 cross_attn_srcs.append(cross_src)
 
         part_units: PartUnits | None = None
-        if self.keypoint_part_anchor_units and self.training and targets is not None:
+        run_units = self.training or self.part_units_in_eval
+        if self.keypoint_part_anchor_units and run_units and targets is not None:
             part_units = build_part_units(
                 targets,
                 self.keypoint_part_anchors,
                 self.num_queries,
-                self.keypoint_part_anchor_noise,
+                self.keypoint_part_anchor_noise if self.training else 0.0,
                 samples.tensors.device,
             )
         transformer_kwargs: dict[str, Any] = {}
