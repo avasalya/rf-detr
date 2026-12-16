@@ -16,6 +16,7 @@ from rfdetr.models.backbone.dinov2_with_windowed_attn import (
     WindowedDinov2WithRegistersBackbone,
     WindowedDinov2WithRegistersConfig,
 )
+from rfdetr.models.ops.modules.ms_deform_attn import MSDeformAttn
 from rfdetr.models.part_tokens import PartTokens, part_token_targets
 
 PATCH, HIDDEN, OUT = 4, 16, 8
@@ -80,6 +81,33 @@ def _tile_energy(features: torch.Tensor) -> torch.Tensor:
     """
     batch = features.shape[0]
     return features.abs().sum(dim=1).reshape(batch, 4, 2, 4, 2).sum(dim=(2, 4))
+
+
+def _centred(encoder: nn.Module, num_tiles: int = 3, trained: bool = True, dam: bool = False) -> PartTokens:
+    """Part tokens with centred tiles bound to ``encoder``; ``trained`` randomises the output layer.
+
+    Examples:
+        >>> _centred(_encoder()).centred
+        True
+    """
+    torch.manual_seed(1)
+    module = PartTokens(
+        HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, num_tiles=num_tiles, tile=TILE, centred=True, dam=dam
+    ).eval()
+    module.bind(encoder)
+    if trained:
+        nn.init.normal_(module.proj.weight)
+    return module
+
+
+def _covered(features: torch.Tensor) -> torch.Tensor:
+    """``[B, H, W]``: True on the fine-map cells with part-token features.
+
+    Examples:
+        >>> _covered(torch.ones(1, OUT, 2, 2)).tolist()
+        [[[True, True], [True, True]]]
+    """
+    return features.abs().sum(dim=1) > 0
 
 
 class TestPartTokens:
@@ -225,6 +253,232 @@ class TestZoomAndTiles:
             PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, tile=TILE, zoom=1)
 
 
+class TestCentredTiles:
+    """``centred``: tiles placed at the score peaks without overlap, in place of the fixed tile grid."""
+
+    def test_features_have_the_fine_map_size(self) -> None:
+        encoder = _encoder()
+        module = _centred(encoder)
+        images = _images()
+        encoder(images)
+
+        features, scores = module(images)
+
+        assert features.shape == (2, OUT, IMAGE // 4, IMAGE // 4)
+        assert scores.shape == (2, IMAGE // PATCH, IMAGE // PATCH)
+
+    def test_untrained_output_is_zero(self) -> None:
+        encoder = _encoder()
+        module = _centred(encoder, trained=False)
+        images = _images()
+        encoder(images)
+
+        features, _ = module(images)
+
+        assert not features.any()
+
+    def test_kept_tiles_do_not_overlap(self) -> None:
+        encoder = _encoder()
+        module = _centred(encoder, num_tiles=3)
+        images = _images()
+        encoder(images)
+
+        features, _ = module(images)
+
+        # 3 tiles of 2 x 2 tokens, one fine-map cell per token: 12 distinct cells.
+        assert (_covered(features).flatten(1).sum(dim=1) == 3 * TILE * TILE).all()
+
+    def test_labelled_token_is_covered_in_training(self) -> None:
+        encoder = _encoder()
+        module = _centred(encoder, num_tiles=1)
+        images = _images()
+        targets = torch.zeros(2, 8, 8)
+        targets[0, 5, 5] = 1.0
+        targets[1, 0, 7] = 1.0
+        encoder(images)
+
+        features, _ = module(images, None, targets)
+
+        covered = _covered(features)
+        assert covered[0, 5, 5] and covered[1, 0, 7]
+
+    def test_a_part_across_the_grid_lines_fits_one_tile(self) -> None:
+        encoder = _encoder()
+        module = _centred(encoder, num_tiles=1)
+        nn.init.zeros_(module.scorer.weight)  # equal scores: the targets alone place the tile
+        images = _images()
+        targets = torch.zeros(2, 8, 8)
+        targets[:, 3:5, 3:5] = 1.0  # over 4 tiles of the fixed 2 x 2 grid
+        encoder(images)
+
+        features, _ = module(images, None, targets)
+
+        expected = torch.zeros(2, 8, 8, dtype=torch.bool)
+        expected[:, 3:5, 3:5] = True
+        assert torch.equal(_covered(features), expected)
+
+    def test_the_fixed_grid_covers_a_quarter_of_that_part(self) -> None:
+        encoder = _encoder()
+        module = _part_tokens(encoder, num_tiles=1)
+        nn.init.zeros_(module.scorer.weight)  # equal scores: the targets alone place the tile
+        images = _images()
+        targets = torch.zeros(2, 8, 8)
+        targets[:, 3:5, 3:5] = 1.0
+        encoder(images)
+
+        features, _ = module(images, None, targets)
+
+        assert (_covered(features)[:, 3:5, 3:5].flatten(1).sum(dim=1) == 1).all()
+
+    def test_padded_tokens_are_not_covered(self) -> None:
+        encoder = _encoder()
+        module = _centred(encoder, num_tiles=3)
+        images = _images()
+        mask = torch.zeros(2, IMAGE, IMAGE, dtype=torch.bool)
+        mask[:, :, IMAGE // 2 :] = True
+        encoder(images)
+
+        features, _ = module(images, mask)
+
+        assert not _covered(features)[:, :, 4:].any()
+
+    def test_features_train_the_blocks_that_run_them(self) -> None:
+        encoder = _encoder()
+        module = _centred(encoder)
+        images = _images()
+        encoder(images)
+
+        features, _ = module(images)
+        features.sum().backward()
+
+        for block in BLOCKS:
+            grad = encoder.encoder.layer[block].mlp.fc1.weight.grad
+            assert grad is not None and bool(grad.abs().sum() > 0)
+        assert module.scorer.weight.grad is None
+
+    def test_patch_must_hold_whole_fine_cells(self) -> None:
+        with pytest.raises(ValueError, match="whole fine-map cells per token"):
+            PartTokens(HIDDEN, OUT, BLOCKS, 6, fine_stride=4, tile=2, centred=True)
+
+
+class TestDecoderAttentionMap:
+    """``dam``: the decoder's face and hand keypoint sampling added to the scorer's targets (Sparse DETR)."""
+
+    def test_weights_land_on_the_sampled_token(self) -> None:
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, dam=True)
+        module.start_dam((2, 2), 3, torch.tensor([1, 2]), 1, 1)
+        locations = torch.zeros(1, 3, 1, 1, 1, 2)
+        locations[0, :, 0, 0, 0] = torch.tensor([0.75, 0.75])  # token (1, 1)
+        locations[0, 0, 0, 0, 0] = torch.tensor([0.25, 0.25])  # keypoint 0: not a part keypoint
+
+        module.record_dam(locations, torch.ones(1, 3, 1, 1))
+
+        assert module.pop_dam().tolist() == [[[0.0, 0.0], [0.0, 2.0]]]
+
+    def test_layers_are_summed(self) -> None:
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, dam=True)
+        module.start_dam((2, 2), 1, torch.tensor([0]), 1, 1)
+        locations = torch.full((1, 1, 1, 1, 1, 2), 0.25)
+
+        module.record_dam(locations, torch.ones(1, 1, 1, 1))
+        module.record_dam(locations, torch.ones(1, 1, 1, 1))
+
+        assert module.pop_dam()[0, 0, 0].item() == 2.0
+
+    def test_only_the_first_query_group_is_read(self) -> None:
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, dam=True)
+        module.start_dam((2, 2), 1, torch.tensor([0]), 2, 1)
+        locations = torch.zeros(1, 2, 1, 1, 1, 2)
+        locations[0, 0] = 0.25  # group 0: token (0, 0)
+        locations[0, 1] = 0.75  # group 1: token (1, 1)
+
+        module.record_dam(locations, torch.ones(1, 2, 1, 1))
+
+        assert module.pop_dam().tolist() == [[[1.0, 0.0], [0.0, 0.0]]]
+
+    def test_calls_of_another_length_are_ignored(self) -> None:
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, dam=True)
+        module.start_dam((2, 2), 3, torch.tensor([0]), 1, 2)
+
+        module.record_dam(torch.full((1, 3, 1, 1, 1, 2), 0.25), torch.ones(1, 3, 1, 1))  # a part unit's pass
+
+        assert module.pop_dam() is None
+
+    def test_nothing_is_recorded_without_a_start(self) -> None:
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, dam=True)
+
+        module.record_dam(torch.full((1, 1, 1, 1, 1, 2), 0.25), torch.ones(1, 1, 1, 1))
+
+        assert module.pop_dam() is None
+
+    def test_points_outside_the_map_are_dropped(self) -> None:
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, dam=True)
+        module.start_dam((2, 2), 1, torch.tensor([0]), 1, 1)
+
+        module.record_dam(torch.full((1, 1, 1, 1, 1, 2), 1.5), torch.ones(1, 1, 1, 1))
+
+        assert not module.pop_dam().any()
+
+    def test_pop_stops_recording(self) -> None:
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, dam=True)
+        module.start_dam((2, 2), 1, torch.tensor([0]), 1, 1)
+        module.pop_dam()
+
+        module.record_dam(torch.full((1, 1, 1, 1, 1, 2), 0.25), torch.ones(1, 1, 1, 1))
+
+        assert module.pop_dam() is None
+
+    def test_targets_gain_the_tiles_share_of_the_most_sampled_tokens(self) -> None:
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, num_tiles=1, tile=2, dam=True)
+        targets = torch.zeros(1, 4, 4)
+        dam = torch.arange(16.0).reshape(1, 4, 4)
+
+        result = module.dam_targets(targets, dam)
+
+        # 1 tile of 2 x 2 tokens of 16: the 4 most sampled tokens.
+        expected = torch.zeros(1, 4, 4)
+        expected[0, 3] = 1.0
+        torch.testing.assert_close(result, expected)
+
+    def test_part_box_targets_stay(self) -> None:
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, num_tiles=1, tile=1, dam=True)
+        targets = torch.zeros(1, 2, 2)
+        targets[0, 0, 0] = 1.0
+
+        result = module.dam_targets(targets, torch.tensor([[[0.0, 0.0], [0.0, 5.0]]]))
+
+        assert result.tolist() == [[[1.0, 0.0], [0.0, 1.0]]]
+
+    def test_unsampled_and_padded_tokens_are_not_added(self) -> None:
+        module = PartTokens(HIDDEN, OUT, BLOCKS, PATCH, fine_stride=4, num_tiles=4, tile=1, dam=True)
+        targets = torch.tensor([[[0.0, 0.0], [0.0, -1.0]]])
+
+        result = module.dam_targets(targets, torch.tensor([[[3.0, 0.0], [0.0, 9.0]]]))
+
+        assert result.tolist() == [[[1.0, 0.0], [0.0, -1.0]]]
+
+
+class TestSamplingHook:
+    """``MSDeformAttn.sampling_hook``: sees the sampling points and weights, changes nothing."""
+
+    def test_hook_sees_points_and_weights_and_output_is_unchanged(self) -> None:
+        torch.manual_seed(0)
+        attention = MSDeformAttn(d_model=16, n_levels=1, n_heads=2, n_points=2).eval()
+        query = torch.randn(1, 3, 16)
+        reference = torch.rand(1, 3, 1, 2)
+        value = torch.randn(1, 16, 16)
+        shapes = torch.tensor([[4, 4]])
+        start = torch.tensor([0])
+        seen: list[tuple[torch.Size, torch.Size]] = []
+        before = attention(query, reference, value, shapes, start, None)
+
+        attention.sampling_hook = lambda points, weights: seen.append((points.shape, weights.shape))
+        after = attention(query, reference, value, shapes, start, None)
+
+        torch.testing.assert_close(after, before)
+        assert seen == [(torch.Size([1, 3, 2, 1, 2, 2]), torch.Size([1, 3, 2, 2]))]
+
+
 class TestPartTokenTargets:
     """The scorer's per-token targets."""
 
@@ -271,3 +525,8 @@ class TestConfig:
     def test_part_tokens_need_part_regions_and_the_fine_map(self) -> None:
         with pytest.raises(ValueError, match="keypoint_part_tokens needs"):
             RFDETRKeypointPreviewConfig(pretrain_weights=None, keypoint_part_tokens=[3, 4, 5])
+
+    @pytest.mark.parametrize("option", ["keypoint_part_token_centred", "keypoint_part_token_dam"])
+    def test_centred_and_dam_need_part_tokens(self, option: str) -> None:
+        with pytest.raises(ValueError, match="need keypoint_part_tokens"):
+            RFDETRKeypointPreviewConfig(pretrain_weights=None, **{option: True})

@@ -58,8 +58,10 @@ from rfdetr.training.cuda_graph_step import CudaGraphTrainingRunner
 from rfdetr.training.fused_adamw_ema import LIBDEVICE_FUNCTIONS, UNSUPPORTED_ADAMW_OPTIONS, FusedAdamWEMA
 from rfdetr.training.param_groups import (
     _build_param_dicts,
+    freeze_all_but_part_pieces,
     freeze_all_but_part_region_heads,
     get_param_dict,
+    part_token_blocks,
     regroup_unmerged_optimizer_state,
     regroup_unmerged_scheduler_kwargs,
 )
@@ -662,6 +664,18 @@ class RFDETRModelModule(LightningModule):
             logger.info(
                 "Block sensitivity probe: %d batches, blocks %s, no optimizer step",
                 train_config.block_fisher_batches, sorted(self._block_fisher.traces),
+            )
+        # S2HAND split (TrainConfig.train_only_part_pieces): only the part pieces and the part-token blocks train.
+        if train_config.train_only_part_pieces:
+            if train_config.part_region_heads_only or self._align_teacher is not None or self._block_fisher is not None:
+                raise ValueError(
+                    "train_only_part_pieces cannot be combined with part_region_heads_only, backbone_align_teacher "
+                    "or block_fisher_batches"
+                )
+            trainable = freeze_all_but_part_pieces(self.model)
+            logger.info(
+                "Part pieces only: %d tensors train (part pieces, part-token blocks %s); the rest is frozen",
+                trainable, part_token_blocks(self.model),
             )
         # New heads first (TrainConfig.part_region_heads_only): only the part-region pieces train.
         if train_config.part_region_heads_only:

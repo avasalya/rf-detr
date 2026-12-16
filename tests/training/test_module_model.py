@@ -371,6 +371,57 @@ def test_part_region_heads_only_freezes_the_rest(tmp_path) -> None:
     assert [parameter.requires_grad for _, parameter in named] == [True, True, True, False, False, False]
 
 
+def test_train_only_part_pieces_freezes_the_rest(tmp_path) -> None:
+    """With train_only_part_pieces only the part pieces and the part-token encoder blocks stay trainable."""
+    mc = _base_model_config()
+    tc = _base_train_config(tmp_path, train_only_part_pieces=True)
+    named = [
+        ("part_region_embed.layers.0.weight", nn.Parameter(torch.zeros(2, 2))),
+        ("transformer.decoder.part_region_mix", nn.Parameter(torch.zeros(3))),
+        ("part_unit_template", nn.Parameter(torch.zeros(2))),
+        ("part_tokens.scorer.weight", nn.Parameter(torch.zeros(1, 2))),
+        ("transformer.kp_fine_map.image_conv.0.weight", nn.Parameter(torch.zeros(2, 2))),
+        ("backbone.0.encoder.encoder.encoder.layer.4.mlp.fc1.weight", nn.Parameter(torch.zeros(2, 2))),
+        ("backbone.0.encoder.encoder.encoder.layer.7.mlp.fc1.weight", nn.Parameter(torch.zeros(2, 2))),
+        ("keypoint_embed.layers.0.weight", nn.Parameter(torch.zeros(2, 2))),
+        ("transformer.decoder.layers.0.weight", nn.Parameter(torch.zeros(2, 2))),
+    ]
+    fake_model = _fake_model()
+    fake_model.named_parameters.side_effect = lambda: iter(named)
+    fake_model.part_tokens.blocks = [3, 4, 5]
+
+    with (
+        patch("rfdetr.training.module_model.build_model_from_config", return_value=fake_model),
+        patch(
+            "rfdetr.training.module_model.build_criterion_from_config",
+            return_value=(_fake_criterion(), _fake_postprocess()),
+        ),
+    ):
+        from rfdetr.training.module_model import RFDETRModelModule
+
+        RFDETRModelModule(mc, tc)
+
+    assert [parameter.requires_grad for _, parameter in named] == [True] * 6 + [False] * 3
+
+
+def test_train_only_part_pieces_with_heads_only_is_refused(tmp_path) -> None:
+    """train_only_part_pieces and part_region_heads_only are two different freezes."""
+    mc = _base_model_config()
+    tc = _base_train_config(tmp_path, train_only_part_pieces=True, part_region_heads_only=True)
+
+    with (
+        patch("rfdetr.training.module_model.build_model_from_config", return_value=_fake_model()),
+        patch(
+            "rfdetr.training.module_model.build_criterion_from_config",
+            return_value=(_fake_criterion(), _fake_postprocess()),
+        ),
+    ):
+        from rfdetr.training.module_model import RFDETRModelModule
+
+        with pytest.raises(ValueError, match="train_only_part_pieces cannot be combined"):
+            RFDETRModelModule(mc, tc)
+
+
 def _make_batch(batch_size=2, channels=3, h=16, w=16):
     """Build a (NestedTensor, targets) tuple for testing.
 

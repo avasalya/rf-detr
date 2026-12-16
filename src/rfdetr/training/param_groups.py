@@ -29,6 +29,68 @@ NEW_PART_PREFIXES = ("backbone.0.projector.", "backbone.0.cross_attn_projector."
 # ``TrainConfig.part_region_heads_only`` only these train.
 PART_REGION_PREFIXES = ("part_region_embed.", "transformer.decoder.part_region_pos_head.", "transformer.part_unit_")
 
+# Parameter-name prefixes of every piece the part-region model adds to a checkpoint trained without it (each is
+# reported new by ``rfdetr.models.weights.load_pretrain_weights``): the part-region pieces, the part units' template,
+# the read mix of the part boxes, the part tokens and the keypoint fine map. ``TrainConfig.lr_part_pieces`` and
+# ``TrainConfig.train_only_part_pieces`` act on these.
+PART_PIECE_PREFIXES = PART_REGION_PREFIXES + (
+    "part_unit_template",
+    "transformer.decoder.part_region_mix",
+    "part_tokens.",
+    "transformer.kp_fine_map.",
+)
+
+
+def part_token_blocks(model: nn.Module) -> list[int]:
+    """The encoder blocks (0-based) that run the model's part tokens; empty without part tokens.
+
+    Examples:
+        >>> part_token_blocks(nn.Linear(2, 2))
+        []
+    """
+    part_tokens = getattr(model, "part_tokens", None)
+    return [] if part_tokens is None else [int(block) for block in part_tokens.blocks]
+
+
+def freeze_all_but_part_pieces(model: nn.Module) -> int:
+    """Freeze every parameter outside :data:`PART_PIECE_PREFIXES` and the part-token encoder blocks.
+
+    The split of "S2HAND: Accuracy-Preservation Trade-Offs for Hand Specialization in Whole-Body Pose Models"
+    (https://arxiv.org/abs/2611.10416): the new hand pieces and a few encoder blocks train, the rest of the trained
+    model stays as it is.
+
+    Args:
+        model: A model built with ``keypoint_part_regions``.
+
+    Returns:
+        Number of trainable parameter tensors.
+
+    Raises:
+        ValueError: If the model has no trainable part piece.
+
+    Examples:
+        >>> model = nn.ModuleDict({"part_tokens": nn.Linear(2, 2), "keypoint_embed": nn.Linear(2, 2)})
+        >>> model.part_tokens.blocks = []
+        >>> freeze_all_but_part_pieces(model)
+        2
+        >>> [name for name, parameter in model.named_parameters() if parameter.requires_grad]
+        ['part_tokens.weight', 'part_tokens.bias']
+    """
+    blocks = set(part_token_blocks(model))
+    pieces = 0
+    trainable = 0
+    for name, parameter in model.named_parameters():
+        if name.startswith(PART_PIECE_PREFIXES):
+            pieces += int(parameter.requires_grad)
+            trainable += int(parameter.requires_grad)
+        elif encoder_block_index(name) in blocks:
+            trainable += int(parameter.requires_grad)
+        else:
+            parameter.requires_grad_(False)
+    if pieces == 0:
+        raise ValueError("train_only_part_pieces needs a model with keypoint_part_regions")
+    return trainable
+
 
 def freeze_all_but_part_region_heads(model: nn.Module) -> int:
     """Freeze every parameter outside :data:`PART_REGION_PREFIXES` and return the number left trainable.
@@ -179,6 +241,15 @@ def _build_param_dicts(args: Any, model_without_ddp: nn.Module) -> list[dict[str
             raise ValueError("lr_tune_blocks is set, but keypoint_part_branch_tune_blocks trains no encoder block")
         for name in tuned:
             backbone_named_param_lr_pairs[name]["lr"] = lr_tune_blocks
+    lr_part_token_blocks = getattr(args, "lr_part_token_blocks", None)
+    if lr_part_token_blocks is not None:
+        # The encoder blocks that run the part tokens get this LR in place of the layer-decayed encoder LR.
+        blocks = set(part_token_blocks(model_without_ddp))
+        if not blocks:
+            raise ValueError("lr_part_token_blocks is set, but the model has no part tokens")
+        for name in backbone_named_param_lr_pairs:
+            if encoder_block_index(name) in blocks:
+                backbone_named_param_lr_pairs[name]["lr"] = lr_part_token_blocks
 
     decoder_key = "transformer.decoder"
     decoder_params = [p for n, p in model_without_ddp.named_parameters() if decoder_key in n and p.requires_grad]
@@ -205,6 +276,22 @@ def _build_param_dicts(args: Any, model_without_ddp: nn.Module) -> list[dict[str
         for group in other_param_dicts:
             if id(group["params"]) in new_part_ids:
                 group["lr"] = lr_new_parts
+
+    lr_part_pieces = getattr(args, "lr_part_pieces", None)
+    if lr_part_pieces is not None:
+        # Own LR for the pieces the part-region model adds (in the decoder too, without the component decay).
+        if lr_new_parts is not None:
+            raise ValueError("lr_part_pieces and lr_new_parts both set an LR for the keypoint fine map: set one")
+        piece_ids = {
+            id(p)
+            for n, p in model_without_ddp.named_parameters()
+            if n.startswith(PART_PIECE_PREFIXES) and p.requires_grad
+        }
+        if not piece_ids:
+            raise ValueError(f"lr_part_pieces is set, but the model has no parameter under {PART_PIECE_PREFIXES}")
+        for group in other_param_dicts + decoder_param_lr_pairs:
+            if id(group["params"]) in piece_ids:
+                group["lr"] = lr_part_pieces
 
     if not getattr(args, "weight_decay_norm_bias", True):
         # No weight decay on the norms and biases outside the encoder (the encoder's groups already have none).

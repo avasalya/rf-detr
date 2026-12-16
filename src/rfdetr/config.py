@@ -845,10 +845,18 @@ class ModelConfig(BaseConfig):
     # also run finer tokens of the 8 best-scored face / hand tiles; the result is added to the keypoint fine map
     # (rfdetr.models.part_tokens). Empty = off.
     keypoint_part_tokens: list[int] = Field(default_factory=list)
-    # Part tokens: tiles kept per image (8 = the parts of 90% of the COCO-WholeBody val images with any, 16 = 99%)
-    # and the enlargement of a tile (2 = patch 6, 3 = patch 4 at patch 12).
+    # Part tokens: tiles kept per image and the enlargement of a tile (2 = patch 6, 3 = patch 4 at patch 12).
+    # COCO-WholeBody val at 672 px, faces and hands of at most a tile's size (48 px), fixed tile grid: all fall in 8
+    # tiles in 80% of the images with any, in 16 tiles in 94% (60% and 82% with 11 to 14 people).
     keypoint_part_token_tiles: int = Field(default=8, ge=1)
     keypoint_part_token_zoom: Literal[2, 3] = 2
+    # Part tokens: tiles placed at the score peaks without overlap in place of the fixed tile grid (the grid splits a
+    # small face or hand over 4 tiles at the median on COCO-WholeBody val at 672 px).
+    keypoint_part_token_centred: bool = False
+    # Part tokens, training: the tokens the decoder's face and hand keypoint tokens sample most are added to the
+    # scorer's targets ("Sparse DETR: Efficient End-to-End Object Detection with Learnable Sparsity",
+    # https://arxiv.org/abs/2111.14330, decoder cross-attention map).
+    keypoint_part_token_dam: bool = False
     # Keypoint fine map: upsample the map the keypoint tokens read with a trainable guided filter guided by the
     # image convolutions, in place of bilinear interpolation alone ("Fast End-to-End Trainable Guided Filter",
     # https://arxiv.org/abs/1803.05619). Starts as the plain fine map. Needs keypoint_fine_stride.
@@ -902,6 +910,8 @@ class ModelConfig(BaseConfig):
             raise ValueError("keypoint_part_regions cannot be combined with keypoint_part_branch.")
         if self.keypoint_part_tokens and not (self.keypoint_part_regions and self.keypoint_fine_stride):
             raise ValueError("keypoint_part_tokens needs keypoint_part_regions and keypoint_fine_stride.")
+        if (self.keypoint_part_token_centred or self.keypoint_part_token_dam) and not self.keypoint_part_tokens:
+            raise ValueError("keypoint_part_token_centred and keypoint_part_token_dam need keypoint_part_tokens.")
         if self.keypoint_fine_guided and not self.keypoint_fine_stride:
             raise ValueError("keypoint_fine_guided needs keypoint_fine_stride.")
         if self.keypoint_fine_stride and self.keypoint_part_branch and self.keypoint_part_branch_freeze:
@@ -1424,6 +1434,15 @@ class TrainConfig(BaseConfig):
     # LR of the encoder blocks tuned with the part branch (ModelConfig.keypoint_part_branch_tune_blocks). None = the
     # encoder's layer-decayed LR. S2HAND (https://arxiv.org/abs/2611.10416): decoder 2e-5, tuned blocks 2e-6.
     lr_tune_blocks: float | None = Field(default=None, gt=0)
+    # S2HAND split ("S2HAND: Accuracy-Preservation Trade-Offs for Hand Specialization in Whole-Body Pose Models",
+    # https://arxiv.org/abs/2611.10416: hand branch 2e-5, tuned encoder blocks 2e-6, the rest frozen).
+    # lr_part_pieces: LR of the pieces the part-region model adds (``rfdetr.training.param_groups.PART_PIECE_PREFIXES``:
+    # part regions, part units, part tokens, keypoint fine map). lr_part_token_blocks: LR of the encoder blocks that
+    # run the part tokens (ModelConfig.keypoint_part_tokens).
+    # train_only_part_pieces: only those two train, everything else stays as loaded. None / False = off.
+    lr_part_pieces: float | None = Field(default=None, gt=0)
+    lr_part_token_blocks: float | None = Field(default=None, gt=0)
+    train_only_part_pieces: bool = False
     # New heads first (needs ModelConfig.keypoint_part_regions): only the part-region pieces train
     # (``rfdetr.training.param_groups.PART_REGION_PREFIXES``); the loaded model stays exactly as trained. A second run
     # that starts from this run's checkpoint with the option off then trains everything: head first, then all, after

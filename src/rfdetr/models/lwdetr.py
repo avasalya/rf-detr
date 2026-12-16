@@ -177,6 +177,8 @@ class LWDETR(nn.Module):
         keypoint_part_tokens: list[int] | None = None,
         keypoint_part_token_tiles: int = 8,
         keypoint_part_token_zoom: int = 2,
+        keypoint_part_token_centred: bool = False,
+        keypoint_part_token_dam: bool = False,
     ) -> None:
         """Initializes the model.
 
@@ -370,8 +372,17 @@ class LWDETR(nn.Module):
                 self.keypoint_fine_stride,
                 num_tiles=int(keypoint_part_token_tiles),
                 zoom=int(keypoint_part_token_zoom),
+                centred=bool(keypoint_part_token_centred),
+                dam=bool(keypoint_part_token_dam),
             )
             self.part_tokens.bind(encoder)
+            if self.part_tokens.dam:
+                # Decoder attention map: every decoder layer's keypoint cross-attention reports its sampling points.
+                layers = [getattr(layer, "kp_cross_attn", None) for layer in self.transformer.decoder.layers]
+                if any(attention is None for attention in layers):
+                    raise ValueError("keypoint_part_token_dam needs keypoint cross-attention in every decoder layer")
+                for attention in layers:
+                    attention.sampling_hook = self.part_tokens.record_dam
         # keypoint_part_branch_freeze (default): only the part branch trains. False: the whole model trains with the
         # branch (new backbone, keypoint fine map). The original keypoints of the branch's parts are then no output
         # any more, yet the part boxes are computed from them, so they keep their own loss
@@ -1091,6 +1102,18 @@ class LWDETR(nn.Module):
             transformer_kwargs["kp_fine_extra"], part_scores = self.part_tokens(
                 samples.tensors, samples.mask, part_score_targets
             )
+            if self.part_tokens.dam and part_score_targets is not None:
+                # Training: the decoder's face / hand keypoint tokens report where they sample (pop_dam below).
+                part_keypoints = torch.cat(
+                    [torch.arange(start, end) for start, end in self.keypoint_part_regions]
+                ).to(samples.tensors.device)
+                self.part_tokens.start_dam(
+                    tuple(part_score_targets.shape[-2:]),
+                    max(self.num_keypoints_per_class),
+                    part_keypoints,
+                    self.group_detr,
+                    self.num_queries + int(getattr(self.transformer, "num_registers", 0)),
+                )
 
         transformer_outputs = self.transformer(
             srcs,
@@ -1103,6 +1126,14 @@ class LWDETR(nn.Module):
             image_size=cast(tuple[int, int], tuple(samples.tensors.shape[-2:])),
             **transformer_kwargs,
         )
+        if self.part_tokens is not None and self.part_tokens.dam:
+            dam = self.part_tokens.pop_dam()
+            if part_score_targets is not None:
+                if dam is None:
+                    raise RuntimeError(
+                        "keypoint_part_token_dam: no keypoint cross-attention call of the person queries was recorded"
+                    )
+                part_score_targets = self.part_tokens.dam_targets(part_score_targets, dam.to(part_score_targets.device))
         pose_out: dict[str, Any] | None = None
         if self.pose_stream_enabled:
             hs, ref_unsigmoid, hs_enc, ref_enc, pose_out = transformer_outputs[:5]
@@ -1755,6 +1786,8 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         keypoint_part_tokens=getattr(args, "keypoint_part_tokens", None),
         keypoint_part_token_tiles=getattr(args, "keypoint_part_token_tiles", 8),
         keypoint_part_token_zoom=getattr(args, "keypoint_part_token_zoom", 2),
+        keypoint_part_token_centred=getattr(args, "keypoint_part_token_centred", False),
+        keypoint_part_token_dam=getattr(args, "keypoint_part_token_dam", False),
         keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
         keypoint_part_anchor_noise=getattr(args, "keypoint_part_anchor_noise", 0.4),
         keypoint_part_anchor_box_output=getattr(args, "keypoint_part_anchor_box_output", False),

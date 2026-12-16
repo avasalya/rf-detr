@@ -7,6 +7,7 @@
 
 import copy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -22,7 +23,9 @@ from rfdetr.models.lwdetr import LWDETR, encoder_block_index
 from rfdetr.training.module_model import RFDETRModelModule
 from rfdetr.training.param_groups import (
     NEW_PART_PREFIXES,
+    PART_PIECE_PREFIXES,
     _build_param_dicts,
+    freeze_all_but_part_pieces,
     freeze_all_but_part_region_heads,
     get_param_dict,
     regroup_unmerged_optimizer_state,
@@ -226,6 +229,98 @@ class TestGetParamDict:
         del args.lr_new_parts
 
         assert [hyperparameters(g) for g in get_param_dict(args, model)] == with_option
+
+    def test_lr_part_pieces_changes_only_the_part_pieces(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """`lr_part_pieces` sets the LR of the part pieces, in the decoder too; every other parameter is unchanged."""
+        model, args = nano_model_and_args
+        model.part_region_embed = nn.Linear(4, 4)
+        model.transformer.decoder.part_region_mix = nn.Parameter(torch.zeros(3))
+        before = {id(p): hyperparameters(g) for g in get_param_dict(args, model) for p in g["params"]}
+        args.lr_part_pieces = 2e-5
+
+        after = {id(p): dict(hyperparameters(g)) for g in get_param_dict(args, model) for p in g["params"]}
+
+        piece_ids = {id(p) for n, p in model.named_parameters() if n.startswith(PART_PIECE_PREFIXES)}
+        assert len(piece_ids) == 3
+        assert after.keys() == before.keys()
+        for parameter_id, group in after.items():
+            if parameter_id in piece_ids:
+                assert group["lr"] == 2e-5
+            else:
+                assert group == dict(before[parameter_id])
+
+    def test_lr_part_pieces_without_part_pieces_is_refused(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """`lr_part_pieces` on a model without part pieces is an error."""
+        model, args = nano_model_and_args
+        args.lr_part_pieces = 2e-5
+
+        with pytest.raises(ValueError, match="lr_part_pieces is set, but the model has no parameter"):
+            get_param_dict(args, model)
+
+    def test_lr_part_pieces_and_lr_new_parts_together_are_refused(
+        self, nano_model_and_args: tuple[LWDETR, Any]
+    ) -> None:
+        """Both options set the keypoint fine map's LR: one of them only."""
+        model, args = nano_model_and_args
+        model.part_region_embed = nn.Linear(4, 4)
+        args.lr_part_pieces = 2e-5
+        args.lr_new_parts = 2e-5
+
+        with pytest.raises(ValueError, match="lr_part_pieces and lr_new_parts"):
+            get_param_dict(args, model)
+
+    def test_lr_part_token_blocks_is_the_lr_of_those_blocks(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """`lr_part_token_blocks` replaces the layer-decayed encoder LR of the part-token blocks alone."""
+        model, args = nano_model_and_args
+        model.part_tokens = SimpleNamespace(blocks=[1, 2])
+        before = {id(p): hyperparameters(g) for g in get_param_dict(args, model) for p in g["params"]}
+        args.lr_part_token_blocks = 2e-6
+
+        after = {id(p): dict(hyperparameters(g)) for g in get_param_dict(args, model) for p in g["params"]}
+
+        block_ids = {id(p) for n, p in model.named_parameters() if encoder_block_index(n) in {1, 2}}
+        assert block_ids
+        for parameter_id, group in after.items():
+            if parameter_id in block_ids:
+                assert group["lr"] == 2e-6
+            else:
+                assert group == dict(before[parameter_id])
+
+    def test_lr_part_token_blocks_without_part_tokens_is_refused(
+        self, nano_model_and_args: tuple[LWDETR, Any]
+    ) -> None:
+        """`lr_part_token_blocks` on a model without part tokens is an error."""
+        model, args = nano_model_and_args
+        args.lr_part_token_blocks = 2e-6
+
+        with pytest.raises(ValueError, match="lr_part_token_blocks is set, but the model has no part tokens"):
+            get_param_dict(args, model)
+
+    def test_train_only_part_pieces_gives_the_optimizer_only_those(
+        self, nano_model_and_args: tuple[LWDETR, Any]
+    ) -> None:
+        """After `freeze_all_but_part_pieces` the optimizer holds the part pieces and the part-token blocks alone."""
+        model, args = nano_model_and_args
+        model.part_region_embed = nn.Linear(4, 4)
+        model.part_tokens = SimpleNamespace(blocks=[1])
+
+        freeze_all_but_part_pieces(model)
+
+        grouped = {id(p) for group in get_param_dict(args, model) for p in group["params"]}
+        expected = {
+            id(p)
+            for n, p in model.named_parameters()
+            if n.startswith(PART_PIECE_PREFIXES) or encoder_block_index(n) == 1
+        }
+        assert len(expected) > 2
+        assert grouped == expected
+
+    def test_train_only_part_pieces_needs_part_pieces(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
+        """A model without part pieces is refused."""
+        model, _ = nano_model_and_args
+
+        with pytest.raises(ValueError, match="train_only_part_pieces needs a model with keypoint_part_regions"):
+            freeze_all_but_part_pieces(model)
 
     def test_one_group_per_distinct_hyperparameter_combination(self, nano_model_and_args: tuple[LWDETR, Any]) -> None:
         """Groups correspond to distinct hyperparameter combinations, not to parameters."""
