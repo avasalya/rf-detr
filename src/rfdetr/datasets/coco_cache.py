@@ -1,0 +1,228 @@
+# ------------------------------------------------------------------------
+# COMET3D: built train annotations cached in memory and on disk
+# Copyright (c) 2026 Ashesh Vasalya (avasalya, asheshvasalya@gmail.com). All Rights Reserved.
+# Licensed under the Apache License, Version 2.0
+# ------------------------------------------------------------------------
+"""Built train annotations, cached so a dataset is parsed once, not once per build.
+
+Building the serialized train split of a large manifest dataset (json parse, COCO index, per-image records) takes
+minutes, and a launch builds it several times: every process of every node, the one-batch smoke run, and again at each
+resolution switch of :class:`~rfdetr.training.callbacks.resolution_schedule.ResolutionScheduleCallback`. The built
+state does not depend on the resolution or the transforms, so it is kept:
+
+- in memory (the last state): a rebuild in the same process (resolution switch) reuses it;
+- on disk, next to the annotation file: every later process, run and clone loads it instead of parsing the json.
+
+The key covers everything the state is made from: each annotation file's path, size and modification time (a
+manifest and all its source files), the build options, and the code that builds it (the bytes of the given source
+files), so a changed dataset, option or builder never reads an old state. Files are written to a temporary name and
+renamed, so a reader never sees a partial file; a file that cannot be read or written is logged and rebuilt, never
+fatal.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pickle
+import socket
+import time
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Any
+
+from rfdetr.utilities.logger import get_logger
+
+logger = get_logger()
+
+#: Bump when the cached tuple changes shape.
+CACHE_FORMAT = 1
+CACHE_DIR_NAME = ".rfdetr_annotation_cache"
+#: Environment variable that moves the disk cache; ``off`` disables it (the in-memory one stays).
+CACHE_DIR_ENV = "RFDETR_ANNOTATION_CACHE_DIR"
+#: Cache files kept per directory (newest first); older ones are deleted when a new one is written.
+KEEP_FILES = 4
+#: A temporary file older than this was left by a killed writer and is deleted.
+STALE_TMP_S = 3600
+
+_memory: dict[str, Any] = {}
+
+
+def annotation_files(ann_file: str | Path) -> list[Path]:
+    """The files a split's annotations are read from: a manifest and its source files, or the one json.
+
+    Args:
+        ann_file: Annotation json or ``manifest.json``.
+
+    Returns:
+        The files, the given one first.
+
+    Examples:
+        >>> import tempfile
+        >>> root = Path(tempfile.mkdtemp())
+        >>> _ = (root / "a.json").write_text("{}")
+        >>> _ = (root / "manifest.json").write_text(json.dumps({"sources": [{"file": "a.json"}]}))
+        >>> [path.name for path in annotation_files(root / "manifest.json")]
+        ['manifest.json', 'a.json']
+        >>> [path.name for path in annotation_files(root / "a.json")]
+        ['a.json']
+    """
+    ann_file = Path(ann_file)
+    if ann_file.name != "manifest.json":
+        return [ann_file]
+    sources = json.loads(ann_file.read_text())["sources"]
+    return [ann_file] + [ann_file.parent / entry["file"] for entry in sources]
+
+
+def cache_key(ann_file: str | Path, options: dict[str, Any], code_files: Iterable[str | Path]) -> str:
+    """Key of a built state: annotation files (path, size, mtime), build options and builder code.
+
+    Args:
+        ann_file: Annotation json or ``manifest.json``.
+        options: Build options that change the state; values must have a stable ``repr``.
+        code_files: Source files of the code that builds the state; their bytes are part of the key.
+
+    Returns:
+        Hex sha256.
+
+    Examples:
+        >>> import tempfile
+        >>> root = Path(tempfile.mkdtemp())
+        >>> _ = (root / "a.json").write_text("{}")
+        >>> key = cache_key(root / "a.json", {"masks": False}, [])
+        >>> key == cache_key(root / "a.json", {"masks": False}, [])
+        True
+        >>> key == cache_key(root / "a.json", {"masks": True}, [])
+        False
+    """
+    digest = hashlib.sha256(f"format={CACHE_FORMAT}".encode())
+    for path in annotation_files(ann_file):
+        stat = path.stat()
+        digest.update(f"|{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}".encode())
+    digest.update(("|" + repr(sorted(options.items()))).encode())
+    for path in [Path(__file__), *map(Path, code_files)]:
+        digest.update(b"|" + Path(path).read_bytes())
+    return digest.hexdigest()
+
+
+def cache_dir(ann_file: str | Path, configured: str | None = None) -> Path | None:
+    """Disk cache directory of a split: ``$RFDETR_ANNOTATION_CACHE_DIR`` or one next to the annotation file.
+
+    Args:
+        ann_file: Annotation json or ``manifest.json``.
+        configured: Value of ``$RFDETR_ANNOTATION_CACHE_DIR``; ``None`` reads the environment.
+
+    Returns:
+        The directory, or ``None`` when the setting is ``off``.
+
+    Examples:
+        >>> cache_dir("/data/annotations/train/manifest.json", configured="")
+        PosixPath('/data/annotations/train/.rfdetr_annotation_cache')
+        >>> cache_dir("/data/annotations/train/manifest.json", configured="/scratch/cache")
+        PosixPath('/scratch/cache')
+        >>> cache_dir("/data/annotations/train/manifest.json", configured="off") is None
+        True
+    """
+    if configured is None:
+        configured = os.environ.get(CACHE_DIR_ENV, "")
+    if configured.lower() == "off":
+        return None
+    return Path(configured) if configured else Path(ann_file).parent / CACHE_DIR_NAME
+
+
+def load_state(key: str, directory: Path | None) -> Any | None:
+    """The cached state of ``key``: from memory, else from disk; ``None`` when neither has it.
+
+    Examples:
+        >>> import tempfile
+        >>> directory = Path(tempfile.mkdtemp())
+        >>> load_state("k", directory) is None
+        True
+        >>> store_state("k", ("state",), directory, write=True)
+        >>> _memory.clear()
+        >>> load_state("k", directory)
+        ('state',)
+    """
+    if key in _memory:
+        logger.info("Train annotations: built state reused from memory (%s)", key[:12])
+        return _memory[key]
+    if directory is None:
+        return None
+    path = directory / f"{key}.pkl"
+    if not path.is_file():
+        return None
+    try:
+        with path.open("rb") as file:
+            state = pickle.load(file)
+    except Exception as error:  # noqa: BLE001 - any unreadable cache file is rebuilt, never fatal
+        logger.warning("Train annotations: cache %s unreadable (%s); building from the json", path, error)
+        return None
+    logger.info("Train annotations: built state loaded from %s", path)
+    _memory.clear()
+    _memory[key] = state
+    return state
+
+
+def store_state(key: str, state: Any, directory: Path | None, write: bool) -> None:
+    """Keep ``state`` in memory (only the last one) and, with ``write``, on disk.
+
+    The file is written under a temporary name and renamed, so readers never see a partial file; older files beyond
+    :data:`KEEP_FILES` are deleted. A failed write is logged, not raised.
+
+    Args:
+        key: :func:`cache_key` of the state.
+        state: Picklable built state.
+        directory: Disk cache directory, or ``None`` for memory only.
+        write: Write the disk file (one process per run should, e.g. global rank 0).
+
+    Examples:
+        >>> import tempfile
+        >>> directory = Path(tempfile.mkdtemp())
+        >>> store_state("k", [1], directory, write=True)
+        >>> sorted(path.name for path in directory.iterdir())
+        ['k.pkl']
+    """
+    _memory.clear()
+    _memory[key] = state
+    if directory is None or not write:
+        return
+    path = directory / f"{key}.pkl"
+    temporary = directory / f".{key}.{socket.gethostname()}.{os.getpid()}.tmp"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with temporary.open("wb") as file:
+            pickle.dump(state, file, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(temporary, path)
+        logger.info("Train annotations: built state cached at %s (%.1f MB)", path, path.stat().st_size / 1e6)
+        _prune(directory, keep=path)
+    except OSError as error:
+        logger.warning("Train annotations: cache write to %s failed (%s); training goes on", path, error)
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _prune(directory: Path, keep: Path) -> None:
+    """Delete cache files beyond the newest :data:`KEEP_FILES` (``keep`` always stays).
+
+    Examples:
+        >>> import tempfile, time
+        >>> directory = Path(tempfile.mkdtemp())
+        >>> for index in range(KEEP_FILES + 2):
+        ...     path = directory / f"{index}.pkl"
+        ...     _ = path.write_bytes(b"x")
+        ...     os.utime(path, (index, index))
+        >>> _prune(directory, keep=directory / "0.pkl")
+        >>> sorted(path.name for path in directory.iterdir())
+        ['0.pkl', '3.pkl', '4.pkl', '5.pkl']
+    """
+    for temporary in directory.glob(".*.tmp"):  # left by a process killed while writing
+        if time.time() - temporary.stat().st_mtime > STALE_TMP_S:
+            temporary.unlink(missing_ok=True)
+    files = sorted(directory.glob("*.pkl"), key=lambda path: path.stat().st_mtime, reverse=True)
+    newest: Sequence[Path] = [path for path in files if path != keep][: KEEP_FILES - 1]
+    for path in files:
+        if path != keep and path not in newest:
+            path.unlink(missing_ok=True)

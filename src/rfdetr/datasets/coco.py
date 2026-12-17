@@ -1,6 +1,6 @@
 # ------------------------------------------------------------------------
 # COMET3D: modified for detrpose_v2 (pose stream, part metrics, adaptive LR, FAMO, auto resources), per-source
-#   train annotation manifests, serialized train annotations and image-read retries
+#   train annotation manifests, serialized train annotations (cached: coco_cache) and image-read retries
 # Copyright (c) 2026 Ashesh Vasalya (avasalya, asheshvasalya@gmail.com). All Rights Reserved.
 # Adapted from RF-DETR (original notice below). Licensed under the Apache License, Version 2.0
 # ------------------------------------------------------------------------
@@ -55,10 +55,12 @@ from rfdetr.datasets._torchvision import (
     Resize,
 )
 from rfdetr.datasets.aug_configs import AUG_CONFIG
+from rfdetr.datasets import coco_cache, coco_manifest
 from rfdetr.datasets.coco_manifest import MANIFEST_NAME, is_manifest, load_manifest_coco
 from rfdetr.datasets.io_utils import decode_image
 from rfdetr.datasets.kornia_transforms import is_gpu_postprocess, resolve_backend_for_build
 from rfdetr.datasets.transforms import AlbumentationsWrapper, Normalize
+from rfdetr.utilities.distributed import _is_launcher_main_process, is_dist_avail_and_initialized, is_main_process
 from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
@@ -762,18 +764,10 @@ class CocoDetection(torchvision.datasets.CocoDetection):  # type: ignore[misc]
         draft_size: int | None = None,
         serialize_annotations: bool = False,
     ) -> None:
-        if is_manifest(ann_file):
-            # per-source files listed in annotations/train/manifest.json, merged into one COCO index
-            torchvision.datasets.VisionDataset.__init__(self, str(img_folder))
-            self.coco = load_manifest_coco(ann_file)
-            self.ids = sorted(self.coco.imgs.keys())
-        else:
-            super().__init__(img_folder, ann_file)
         self._transforms = transforms
         self._draft_size = draft_size
         self.include_masks = include_masks
         self.include_keypoints = include_keypoints
-        _drop_unused_annotation_fields(self.coco, include_masks)
         if cat2label is not None and not remap_category_ids:
             raise ValueError(
                 "cat2label was supplied but remap_category_ids is False, so the mapping would be ignored. "
@@ -781,42 +775,75 @@ class CocoDetection(torchvision.datasets.CocoDetection):  # type: ignore[misc]
             )
         self.cat2label: dict[int, int] | None
         self.label2cat: dict[int, int] | None
-        if remap_category_ids:
-            # Mapping from original COCO category_id to contiguous label indices
-            if cat2label is not None:
-                self.cat2label = dict(cat2label)
-            elif include_keypoints:
-                self.cat2label = _build_keypoint_cat2label(self.coco, num_keypoints_per_class)
-            else:
-                annotated = {int(annotation["category_id"]) for annotation in self.coco.anns.values()}
-                kept = filter_parent_categories(list(self.coco.cats.values()), annotated)
-                self.cat2label = {int(category["id"]): label for label, category in enumerate(kept)}
-                dropped = sorted(set(self.coco.cats) - set(self.cat2label))
-                if dropped:
-                    logger.info(
-                        "Skipping unannotated COCO grouping categories when assigning label indices: %s",
-                        ", ".join(f"{cat_id} ({self.coco.cats[cat_id]['name']})" for cat_id in dropped),
-                    )
-            # Reverse mapping from contiguous label indices back to COCO category_id
-            self.label2cat = {label: cat_id for cat_id, label in self.cat2label.items()}
-            # Expose label-to-category mapping on the underlying COCO API object for evaluators
-            self.coco.label2cat = self.label2cat
+        self._records: SerializedRecords | None = None
+        # The serialized train split is cached (memory + disk, rfdetr.datasets.coco_cache): it depends on the
+        # annotation files and these options only, not on the resolution or transforms.
+        key = directory = None
+        if serialize_annotations:
+            options = {
+                "include_masks": include_masks,
+                "include_keypoints": include_keypoints,
+                "num_keypoints_per_class": None if num_keypoints_per_class is None else list(num_keypoints_per_class),
+                "remap_category_ids": remap_category_ids,
+                "cat2label": None if cat2label is None else sorted(cat2label.items()),
+                "torchvision": torchvision.__version__,
+            }
+            key = coco_cache.cache_key(ann_file, options, [__file__, coco_manifest.__file__])
+            directory = coco_cache.cache_dir(ann_file)
+        state = None if key is None else coco_cache.load_state(key, directory)
+        if state is not None:
+            torchvision.datasets.VisionDataset.__init__(self, str(img_folder))
+            self.coco, self.ids, self.cat2label, self.label2cat, self._records = state
         else:
-            self.cat2label = None
-            self.label2cat = None
+            if is_manifest(ann_file):
+                # per-source files listed in annotations/train/manifest.json, merged into one COCO index
+                torchvision.datasets.VisionDataset.__init__(self, str(img_folder))
+                self.coco = load_manifest_coco(ann_file)
+                self.ids = sorted(self.coco.imgs.keys())
+            else:
+                super().__init__(img_folder, ann_file)
+            _drop_unused_annotation_fields(self.coco, include_masks)
+            if remap_category_ids:
+                # Mapping from original COCO category_id to contiguous label indices
+                if cat2label is not None:
+                    self.cat2label = dict(cat2label)
+                elif include_keypoints:
+                    self.cat2label = _build_keypoint_cat2label(self.coco, num_keypoints_per_class)
+                else:
+                    annotated = {int(annotation["category_id"]) for annotation in self.coco.anns.values()}
+                    kept = filter_parent_categories(list(self.coco.cats.values()), annotated)
+                    self.cat2label = {int(category["id"]): label for label, category in enumerate(kept)}
+                    dropped = sorted(set(self.coco.cats) - set(self.cat2label))
+                    if dropped:
+                        logger.info(
+                            "Skipping unannotated COCO grouping categories when assigning label indices: %s",
+                            ", ".join(f"{cat_id} ({self.coco.cats[cat_id]['name']})" for cat_id in dropped),
+                        )
+                # Reverse mapping from contiguous label indices back to COCO category_id
+                self.label2cat = {label: cat_id for cat_id, label in self.cat2label.items()}
+                # Expose label-to-category mapping on the underlying COCO API object for evaluators
+                self.coco.label2cat = self.label2cat
+            else:
+                self.cat2label = None
+                self.label2cat = None
+            if serialize_annotations:
+                self._records = SerializedRecords(
+                    [(self.coco.imgs[image_id]["file_name"], self._load_target(image_id)) for image_id in self.ids]
+                )
+                _drop_annotation_index(self.coco)
+                gc.collect()
+            if key is not None:
+                state = (self.coco, self.ids, self.cat2label, self.label2cat, self._records)
+                # one writer per run; before the process group is up, the launcher's rank decides (any extra writer
+                # is harmless: each writes its own temporary file and renames it)
+                writer = is_main_process() if is_dist_avail_and_initialized() else _is_launcher_main_process()
+                coco_cache.store_state(key, state, directory, write=writer)
         self.prepare = ConvertCoco(
             include_masks=include_masks,
             include_keypoints=include_keypoints,
             cat2label=self.cat2label,
             num_keypoints_per_class=num_keypoints_per_class,
         )
-        self._records: SerializedRecords | None = None
-        if serialize_annotations:
-            self._records = SerializedRecords(
-                [(self.coco.imgs[image_id]["file_name"], self._load_target(image_id)) for image_id in self.ids]
-            )
-            _drop_annotation_index(self.coco)
-            gc.collect()
 
     def _decode_image(self, file_name: str) -> tuple[Image.Image, tuple[float, float]]:
         """Decode one image through :func:`decode_image`, drafting when ``draft_size`` is set.
