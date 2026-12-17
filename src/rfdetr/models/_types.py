@@ -64,6 +64,7 @@ class BuilderArgs(Protocol):
     keypoint_part_token_zoom: int
     keypoint_part_token_centred: bool
     keypoint_part_token_dam: bool
+    keypoint_part_token_regions: list[list[int]]
     keypoint_fine_guided: bool
     keypoint_part_branch_freeze: bool
     keypoint_part_branch_tune_blocks: list[int] | None

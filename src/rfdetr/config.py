@@ -857,6 +857,9 @@ class ModelConfig(BaseConfig):
     # scorer's targets ("Sparse DETR: Efficient End-to-End Object Detection with Learnable Sparsity",
     # https://arxiv.org/abs/2111.14330, decoder cross-attention map).
     keypoint_part_token_dam: bool = False
+    # Part tokens: the part regions the scorer is trained on (a subset of keypoint_part_regions), e.g. face and hands
+    # only when the feet are part regions too. Empty = every part region.
+    keypoint_part_token_regions: list[list[int]] = Field(default_factory=list)
     # Keypoint fine map: upsample the map the keypoint tokens read with a trainable guided filter guided by the
     # image convolutions, in place of bilinear interpolation alone ("Fast End-to-End Trainable Guided Filter",
     # https://arxiv.org/abs/1803.05619). Starts as the plain fine map. Needs keypoint_fine_stride.
@@ -912,6 +915,12 @@ class ModelConfig(BaseConfig):
             raise ValueError("keypoint_part_tokens needs keypoint_part_regions and keypoint_fine_stride.")
         if (self.keypoint_part_token_centred or self.keypoint_part_token_dam) and not self.keypoint_part_tokens:
             raise ValueError("keypoint_part_token_centred and keypoint_part_token_dam need keypoint_part_tokens.")
+        if self.keypoint_part_token_regions:
+            if not self.keypoint_part_tokens:
+                raise ValueError("keypoint_part_token_regions needs keypoint_part_tokens.")
+            regions = {tuple(region) for region in self.keypoint_part_regions}
+            if any(tuple(region) not in regions for region in self.keypoint_part_token_regions):
+                raise ValueError("keypoint_part_token_regions must be part regions (keypoint_part_regions).")
         if self.keypoint_fine_guided and not self.keypoint_fine_stride:
             raise ValueError("keypoint_fine_guided needs keypoint_fine_stride.")
         if self.keypoint_fine_stride and self.keypoint_part_branch and self.keypoint_part_branch_freeze:

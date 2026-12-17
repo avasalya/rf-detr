@@ -403,6 +403,56 @@ def _warn_on_partial_load(incompatible: Any, pretrain_weights_path: str) -> None
     )
 
 
+_PART_REGION_MIX_KEY = "transformer.decoder.part_region_mix"
+
+
+def remap_part_region_mix(checkpoint: dict[str, Any], nn_model: Any) -> None:
+    """Fit the checkpoint's per-part region mix to a model with a different set of part regions.
+
+    ``transformer.decoder.part_region_mix`` holds one value per part region (``keypoint_part_regions``, sorted). A
+    model with more or other part regions than the checkpoint (e.g. the feet added to face and hands) takes the
+    checkpoint's value for each region both have and keeps its own start value (0: the person box) for a new region.
+    The checkpoint's regions come from its ``model_config``. Modifies ``checkpoint["model"]`` in place; a checkpoint
+    whose mix already fits, or a model without part regions, is left unchanged.
+
+    Args:
+        checkpoint: Loaded checkpoint with ``"model"`` and, for a mismatch, ``"model_config"``.
+        nn_model: The model the checkpoint is loaded into.
+
+    Raises:
+        ValueError: If the mix does not fit and the checkpoint's part regions are unknown or do not match its mix.
+    """
+    state = checkpoint["model"]
+    decoder = getattr(getattr(nn_model, "transformer", None), "decoder", None)
+    mix = getattr(decoder, "part_region_mix", None)
+    if _PART_REGION_MIX_KEY not in state or not isinstance(mix, Tensor):
+        return
+    if state[_PART_REGION_MIX_KEY].shape == mix.shape:
+        return
+    model_config = checkpoint.get("model_config") or {}
+    if not isinstance(model_config, dict):
+        model_config = getattr(model_config, "__dict__", {})
+    old_regions = sorted((int(start), int(end)) for start, end in model_config.get("keypoint_part_regions") or [])
+    old_mix = state[_PART_REGION_MIX_KEY]
+    if len(old_regions) != old_mix.numel():
+        raise ValueError(
+            f"load_pretrain_weights: {_PART_REGION_MIX_KEY} has {old_mix.numel()} values but the checkpoint's "
+            f"keypoint_part_regions are {old_regions}; cannot map them to the model's part regions"
+        )
+    new_regions = [tuple(region) for region in getattr(decoder, "part_region_groups", [])]
+    new_mix = mix.detach().clone().to(old_mix.dtype)
+    for index, region in enumerate(new_regions):
+        if region in old_regions:
+            new_mix[index] = old_mix[old_regions.index(region)]
+    logger.info(
+        "load_pretrain_weights: part-region mix mapped from regions %s to %s (new regions start at %s).",
+        old_regions,
+        new_regions,
+        [float(value) for value in mix.detach().flatten()],
+    )
+    state[_PART_REGION_MIX_KEY] = new_mix
+
+
 def interpolate_position_embeddings(
     checkpoint_state: dict[str, Any],
     pe_size: int,
@@ -778,6 +828,7 @@ def load_pretrain_weights(
         )
         checkpoint["model"].pop("_kp_active_mask", None)
     interpolate_position_embeddings(checkpoint["model"], mc.positional_encoding_size)
+    remap_part_region_mix(checkpoint, nn_model)
     incompatible = nn_model.load_state_dict(checkpoint["model"], strict=False)
     # Part branch (keypoint_part_branch): a checkpoint of the original model has no branch weights, so the branch
     # starts as a copy of the keypoint path just loaded. A checkpoint that has only some of them is broken.

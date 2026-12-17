@@ -9,6 +9,7 @@ inside that box, for people and for part units alike. No second set of tokens.""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -21,6 +22,7 @@ from rfdetr.config import RFDETRKeypointPreviewConfig
 from rfdetr.models.lwdetr import LWDETR
 from rfdetr.models.math import MLP
 from rfdetr.models.transformer import Transformer, part_anchor_boxes
+from rfdetr.models.weights import remap_part_region_mix
 from rfdetr.utilities.tensors import NestedTensor
 
 HIDDEN = 16
@@ -783,3 +785,42 @@ class TestConfig:
                 keypoint_part_regions=WHOLEBODY_PARTS,
                 keypoint_part_branch=list(range(23, 133)),
             )
+
+
+class TestRemapPartRegionMix:
+    """A checkpoint trained with fewer part regions loads into a model with more (the feet added)."""
+
+    @staticmethod
+    def _checkpoint(mix: list[float], regions: list[list[int]] | None) -> dict[str, Any]:
+        """Checkpoint dict with only the region mix and its model config.
+
+        Examples:
+            >>> sorted(TestRemapPartRegionMix._checkpoint([0.5], [[2, 4]]))
+            ['model', 'model_config']
+        """
+        config = {} if regions is None else {"keypoint_part_regions": regions}
+        return {"model": {"transformer.decoder.part_region_mix": torch.tensor(mix)}, "model_config": config}
+
+    def test_shared_regions_keep_their_value_new_ones_start_at_zero(self) -> None:
+        model = SimpleNamespace(transformer=_transformer([[0, 2], [2, 4], [4, 5]]))
+        checkpoint = self._checkpoint([0.25, 0.75], [[2, 4], [4, 5]])
+
+        remap_part_region_mix(checkpoint, model)
+
+        assert checkpoint["model"]["transformer.decoder.part_region_mix"].tolist() == [0.0, 0.25, 0.75]
+
+    def test_matching_mix_is_left_unchanged(self) -> None:
+        model = SimpleNamespace(transformer=_transformer(PART_REGIONS))
+        checkpoint = self._checkpoint([0.25, 0.75], None)
+
+        remap_part_region_mix(checkpoint, model)
+
+        assert checkpoint["model"]["transformer.decoder.part_region_mix"].tolist() == [0.25, 0.75]
+
+    def test_unknown_checkpoint_regions_are_refused(self) -> None:
+        model = SimpleNamespace(transformer=_transformer([[0, 2], [2, 4], [4, 5]]))
+        checkpoint = self._checkpoint([0.25, 0.75], None)
+
+        with pytest.raises(ValueError, match="cannot map"):
+            remap_part_region_mix(checkpoint, model)
+

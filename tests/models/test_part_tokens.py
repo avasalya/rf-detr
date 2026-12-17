@@ -530,3 +530,29 @@ class TestConfig:
     def test_centred_and_dam_need_part_tokens(self, option: str) -> None:
         with pytest.raises(ValueError, match="need keypoint_part_tokens"):
             RFDETRKeypointPreviewConfig(pretrain_weights=None, **{option: True})
+
+    def test_token_regions_need_part_tokens(self) -> None:
+        with pytest.raises(ValueError, match="keypoint_part_token_regions needs keypoint_part_tokens"):
+            RFDETRKeypointPreviewConfig(pretrain_weights=None, keypoint_part_token_regions=[[23, 91]])
+
+    def test_token_regions_must_be_part_regions(self) -> None:
+        with pytest.raises(ValueError, match="must be part regions"):
+            RFDETRKeypointPreviewConfig(
+                pretrain_weights=None,
+                keypoint_part_regions=[[23, 91], [91, 112], [112, 133]],
+                keypoint_fine_stride=4,
+                keypoint_part_tokens=[3, 4, 5],
+                keypoint_part_token_regions=[[17, 20]],
+            )
+
+    def test_token_regions_subset_is_accepted(self) -> None:
+        """Feet as part regions, the scorer on face and hands only."""
+        config = RFDETRKeypointPreviewConfig(
+            pretrain_weights=None,
+            keypoint_part_regions=[[17, 20], [20, 23], [23, 91], [91, 112], [112, 133]],
+            keypoint_fine_stride=4,
+            keypoint_part_tokens=[3, 4, 5],
+            keypoint_part_token_regions=[[23, 91], [91, 112], [112, 133]],
+        )
+
+        assert config.keypoint_part_token_regions == [[23, 91], [91, 112], [112, 133]]

@@ -179,6 +179,7 @@ class LWDETR(nn.Module):
         keypoint_part_token_zoom: int = 2,
         keypoint_part_token_centred: bool = False,
         keypoint_part_token_dam: bool = False,
+        keypoint_part_token_regions: list[list[int]] | None = None,
     ) -> None:
         """Initializes the model.
 
@@ -358,6 +359,7 @@ class LWDETR(nn.Module):
         # Part tokens (keypoint_part_tokens = the encoder blocks that run them; empty = off): finer tokens of the
         # best-scored face / hand tiles, added to the keypoint fine map (rfdetr.models.part_tokens).
         self.part_tokens: PartTokens | None = None
+        self.part_token_regions: list[tuple[int, int]] = []
         if keypoint_part_tokens:
             if not (self.keypoint_part_regions and self.keypoint_fine_stride):
                 raise ValueError("keypoint_part_tokens needs keypoint_part_regions and keypoint_fine_stride")
@@ -376,6 +378,11 @@ class LWDETR(nn.Module):
                 dam=bool(keypoint_part_token_dam),
             )
             self.part_tokens.bind(encoder)
+            # The part regions the scorer is trained on (keypoint_part_token_regions; empty = every part region).
+            self.part_token_regions = [(int(start), int(end)) for start, end in (keypoint_part_token_regions or [])]
+            if not set(self.part_token_regions) <= set(self.keypoint_part_regions):
+                raise ValueError("keypoint_part_token_regions must be part regions (keypoint_part_regions)")
+            self.part_token_regions = self.part_token_regions or list(self.keypoint_part_regions)
             if self.part_tokens.dam:
                 # Decoder attention map: every decoder layer's keypoint cross-attention reports its sampling points.
                 layers = [getattr(layer, "kp_cross_attn", None) for layer in self.transformer.decoder.layers]
@@ -1094,7 +1101,7 @@ class LWDETR(nn.Module):
                 patch_size = self.part_tokens.patch_size
                 part_score_targets = part_token_targets(
                     targets,
-                    self.keypoint_part_regions,
+                    self.part_token_regions,
                     samples.mask,
                     patch_size,
                     (samples.tensors.shape[-2] // patch_size, samples.tensors.shape[-1] // patch_size),
@@ -1105,7 +1112,7 @@ class LWDETR(nn.Module):
             if self.part_tokens.dam and part_score_targets is not None:
                 # Training: the decoder's face / hand keypoint tokens report where they sample (pop_dam below).
                 part_keypoints = torch.cat(
-                    [torch.arange(start, end) for start, end in self.keypoint_part_regions]
+                    [torch.arange(start, end) for start, end in self.part_token_regions]
                 ).to(samples.tensors.device)
                 self.part_tokens.start_dam(
                     tuple(part_score_targets.shape[-2:]),
@@ -1788,6 +1795,7 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         keypoint_part_token_zoom=getattr(args, "keypoint_part_token_zoom", 2),
         keypoint_part_token_centred=getattr(args, "keypoint_part_token_centred", False),
         keypoint_part_token_dam=getattr(args, "keypoint_part_token_dam", False),
+        keypoint_part_token_regions=getattr(args, "keypoint_part_token_regions", None),
         keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
         keypoint_part_anchor_noise=getattr(args, "keypoint_part_anchor_noise", 0.4),
         keypoint_part_anchor_box_output=getattr(args, "keypoint_part_anchor_box_output", False),
