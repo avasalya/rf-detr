@@ -864,6 +864,18 @@ class ModelConfig(BaseConfig):
     # image convolutions, in place of bilinear interpolation alone ("Fast End-to-End Trainable Guided Filter",
     # https://arxiv.org/abs/1803.05619). Starts as the plain fine map. Needs keypoint_fine_stride.
     keypoint_fine_guided: bool = False
+    # Keypoint fine map: upsample the map the keypoint tokens read with AnyUp ("AnyUp: Universal Feature
+    # Upsampling", ICLR 2026, https://arxiv.org/abs/2510.12764) in place of bilinear interpolation: the paper's
+    # model, vendored unchanged (rfdetr.models.anyup), plain windowed attention. Its inputs are the normalized
+    # input image (guidance) and the keypoint map (features); its output has the keypoint map's channels. Needs
+    # keypoint_fine_stride; not with keypoint_fine_guided.
+    keypoint_fine_anyup: bool = False
+    # AnyUp weights (URL or file) loaded when the start checkpoint has none. Default: the paper's release
+    # (anyup_paper.pth, trained on DINOv2 ViT-S/14 features), downloaded once into torch hub's cache as the paper's
+    # hubconf.anyup does. None = AnyUp's own initialisation. Read only with keypoint_fine_anyup.
+    keypoint_fine_anyup_weights: str | None = (
+        "https://github.com/wimmerth/anyup/releases/download/checkpoint/anyup_paper.pth"
+    )
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -923,6 +935,10 @@ class ModelConfig(BaseConfig):
                 raise ValueError("keypoint_part_token_regions must be part regions (keypoint_part_regions).")
         if self.keypoint_fine_guided and not self.keypoint_fine_stride:
             raise ValueError("keypoint_fine_guided needs keypoint_fine_stride.")
+        if self.keypoint_fine_anyup and not self.keypoint_fine_stride:
+            raise ValueError("keypoint_fine_anyup needs keypoint_fine_stride.")
+        if self.keypoint_fine_anyup and self.keypoint_fine_guided:
+            raise ValueError("keypoint_fine_anyup and keypoint_fine_guided cannot both be set (two upsamplers).")
         if self.keypoint_fine_stride and self.keypoint_part_branch and self.keypoint_part_branch_freeze:
             raise ValueError(
                 "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False (the keypoint "

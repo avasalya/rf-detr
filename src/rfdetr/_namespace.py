@@ -76,6 +76,8 @@ _MC_NAMESPACE_FIELDS = {
     "keypoint_part_token_dam",
     "keypoint_part_token_regions",
     "keypoint_fine_guided",
+    "keypoint_fine_anyup",
+    "keypoint_fine_anyup_weights",
     "keypoint_part_branch_tune_blocks",
     "dual_projector",
     "dual_projector_kp_only",

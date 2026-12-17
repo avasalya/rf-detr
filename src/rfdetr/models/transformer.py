@@ -313,6 +313,7 @@ class Transformer(nn.Module):
         keypoint_part_fine_stride: int = 0,
         keypoint_fine_stride: int = 0,
         keypoint_fine_guided: bool = False,
+        keypoint_fine_anyup: bool = False,
         keypoint_part_regions: Sequence[Sequence[int]] | None = None,
     ) -> None:
         super().__init__()
@@ -536,7 +537,12 @@ class Transformer(nn.Module):
                 raise ValueError("keypoint_fine_stride needs lite_refpoint_refine=True")
             if num_feature_levels != 1:
                 raise ValueError("keypoint_fine_stride needs a single feature level (num_feature_levels=1)")
-            self.kp_fine_map = PartFineMap(d_model, int(keypoint_fine_stride), guided=bool(keypoint_fine_guided))
+            self.kp_fine_map = PartFineMap(
+                d_model,
+                int(keypoint_fine_stride),
+                guided=bool(keypoint_fine_guided),
+                anyup=bool(keypoint_fine_anyup),
+            )
 
         self._export = False
         self._cuda_graph_spatial_shapes: dict[tuple[torch.device, tuple[tuple[int, int], ...]], Tensor] | None = None
@@ -2882,6 +2888,7 @@ def build_transformer(args: BuilderArgs) -> Transformer:
         keypoint_part_fine_stride=getattr(args, "keypoint_part_fine_stride", 0),
         keypoint_fine_stride=getattr(args, "keypoint_fine_stride", 0),
         keypoint_fine_guided=getattr(args, "keypoint_fine_guided", False),
+        keypoint_fine_anyup=getattr(args, "keypoint_fine_anyup", False),
     )
 
 

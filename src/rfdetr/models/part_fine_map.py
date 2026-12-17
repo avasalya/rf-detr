@@ -21,6 +21,10 @@ compute and do not output. Their fusion ends with a batch norm; here it does not
 "pass the semantic channels, ignore the detail channels", so before training the fine map is the frozen map resized
 and the part branch starts from what it read before.
 
+With ``anyup`` the semantic map is upsampled by AnyUp ("AnyUp: Universal Feature Upsampling", ICLR 2026,
+https://arxiv.org/abs/2510.12764) in place of bilinear interpolation: the paper's model, vendored unchanged in
+``rfdetr.models.anyup`` and called through its own ``forward(image, features, output_size)``.
+
 The frozen path does not use this module: its outputs are unchanged whatever is trained here. Every weight lives
 under a ``part_fine_*`` name, so it trains with the part branch and may be absent from a checkpoint.
 """
@@ -34,6 +38,8 @@ import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
 
 PART_FINE_STRIDES = (4, 8)
+# The paper's released AnyUp weights (trained on DINOv2 ViT-S/14 features), as its ``hubconf.anyup`` loads them.
+ANYUP_PAPER_WEIGHTS = "https://github.com/wimmerth/anyup/releases/download/checkpoint/anyup_paper.pth"
 
 
 class PartFineMap(nn.Module):
@@ -46,12 +52,17 @@ class PartFineMap(nn.Module):
             Detection Meets DINOv3" uses with a ViT-S backbone (DEIMv2-L, ``conv_inplane``).
         guided: Upsample the semantic map with a trainable guided filter whose guide is the detail map, in place of
             bilinear interpolation alone (``_guided``). Starts off (``guide_gate`` = 0): the output is then unchanged.
+        anyup: Upsample the semantic map with AnyUp in place of bilinear interpolation: the paper's model
+            (``AnyUp()``, the arguments of the paper's ``hubconf.anyup``: plain windowed attention, no NATTEN). Its
+            weights start at AnyUp's own initialisation; ``load_anyup`` loads the released ones. Not with ``guided``.
     """
 
-    def __init__(self, dim: int, stride: int, inplanes: int = 32, guided: bool = False) -> None:
+    def __init__(self, dim: int, stride: int, inplanes: int = 32, guided: bool = False, anyup: bool = False) -> None:
         super().__init__()
         if stride not in PART_FINE_STRIDES:
             raise ValueError(f"part fine map: stride must be one of {PART_FINE_STRIDES}, got {stride}")
+        if guided and anyup:
+            raise ValueError("part fine map: guided and anyup are two upsamplers of the same map; pick one")
         self.dim = dim
         self.stride = stride
         # Image -> stride 4.
@@ -91,10 +102,30 @@ class PartFineMap(nn.Module):
                 nn.Conv2d(32, dim, kernel_size=1, bias=False),
             )
             self.guide_gate = nn.Parameter(torch.zeros(dim))
+        self.anyup: nn.Module | None = None
+        if anyup:
+            from rfdetr.models.anyup.model import AnyUp
+
+            self.anyup = AnyUp()  # type: ignore[no-untyped-call]
         self._export = False
 
     def export(self) -> None:
         self._export = True
+
+    def load_anyup(self, source: str) -> None:
+        """Load AnyUp weights (a state dict, e.g. the paper's ``anyup_paper.pth``) into ``anyup``, strictly.
+
+        ``source`` is a URL or a file. A URL is downloaded once into torch hub's cache (``~/.cache/torch/hub``) and
+        read from there afterwards: the paper's ``hubconf.anyup`` does the same
+        (``torch.hub.load_state_dict_from_url``, then ``AnyUp().load_state_dict(state)``).
+        """
+        if self.anyup is None:
+            raise ValueError("part fine map: load_anyup needs anyup=True")
+        if source.startswith(("https://", "http://")):
+            state = torch.hub.load_state_dict_from_url(source, map_location="cpu", progress=False, weights_only=True)
+        else:
+            state = torch.load(source, map_location="cpu", weights_only=True)
+        self.anyup.load_state_dict(state)
 
     def reset_fusion(self) -> None:
         """Start state of the fusion: output = the resized frozen map (detail channels have zero weight)."""
@@ -129,7 +160,10 @@ class PartFineMap(nn.Module):
             size = (int(detail.shape[-2]), int(detail.shape[-1]))
         else:
             size = (detail.shape[-2], detail.shape[-1])
-        resized = F.interpolate(semantic, size=size, mode="bilinear", align_corners=False)
+        if self.anyup is not None:
+            resized = self.anyup(image, semantic, output_size=size)
+        else:
+            resized = F.interpolate(semantic, size=size, mode="bilinear", align_corners=False)
         if self.guide_gate is not None:
             guided = self._guided(semantic, detail, size).to(resized.dtype)
             resized = resized + self.guide_gate.to(resized.dtype)[None, :, None, None] * (guided - resized)
