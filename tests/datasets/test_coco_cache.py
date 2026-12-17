@@ -46,9 +46,17 @@ def build(directory: Path, ann_file: Path, **kwargs: Any) -> tuple[CocoDetection
         >>> len(dataset), built
         (3, 1)
     """
-    with patch("rfdetr.datasets.coco.SerializedRecords", wraps=SerializedRecords) as records:
+    calls = []
+    original = SerializedRecords.__init__
+
+    def counting(self: SerializedRecords, items: Any) -> None:
+        calls.append(len(items))
+        original(self, items)
+
+    # patch the method, not the class: pickling the cached state needs the module's class to be the real one
+    with patch.object(SerializedRecords, "__init__", counting):
         dataset = CocoDetection(directory, ann_file, **{**KWARGS, **kwargs})
-    return dataset, records.call_count
+    return dataset, len(calls)
 
 
 def cache_files(ann_file: Path) -> list[str]:
