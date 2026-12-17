@@ -25,13 +25,14 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import io
 import json
 import os
 import pickle
 import socket
 import sys
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -39,13 +40,11 @@ from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
 
-#: Bump when the cached tuple changes shape.
+#: Bump when the cached tuple or the file layout (pickle + checksum) changes.
 CACHE_FORMAT = 2
 CACHE_DIR_NAME = ".rfdetr_annotation_cache"
 #: Environment variable that moves the disk cache; ``off`` disables it (the in-memory one stays).
 CACHE_DIR_ENV = "RFDETR_ANNOTATION_CACHE_DIR"
-#: Cache files kept per directory (newest first); older ones are deleted when a new one is written.
-KEEP_FILES = 4
 #: A temporary file older than this was left by a killed writer and is deleted.
 STALE_TMP_S = 3600
 #: Name of a per-source manifest; equal to ``rfdetr.datasets.coco_manifest.MANIFEST_NAME`` (a test checks it), not
@@ -148,8 +147,8 @@ def cache_key(ann_file: str | Path, options: dict[str, Any], code_files: Iterabl
         digest.update(f"|{path.resolve()}|{file_digest(path)}".encode())
     digest.update(("|" + repr(sorted(options.items()))).encode())
     digest.update(("|" + repr(library_versions())).encode())
-    for path in [Path(__file__), *map(Path, code_files)]:
-        digest.update(b"|" + Path(path).read_bytes())
+    for path in map(Path, code_files):  # this module's own file layout is covered by CACHE_FORMAT
+        digest.update(b"|" + path.read_bytes())
     return digest.hexdigest()
 
 
@@ -196,22 +195,26 @@ def load_state(key: str, directory: Path | None) -> Any | None:
     if key in _memory:
         logger.info("Train annotations: built state reused from memory (%s)", key[:12])
         return _memory[key]
+    _memory.clear()  # another split's state: release it before this one is loaded or built
     if directory is None:
         return None
     path = directory / f"{key}.pkl"
     if not path.is_file():
         return None
     try:
-        data = path.read_bytes()
-        payload, stored = memoryview(data)[:-CHECKSUM_HEX], bytes(data[-CHECKSUM_HEX:])
-        if len(data) <= CHECKSUM_HEX or _checksum(payload).hexdigest().encode() != stored:
+        # One pass, no copy of the file in memory: unpickle from the stream while checksumming it, then compare
+        # with the stored checksum; a damaged file's state is dropped before anything uses it.
+        with path.open("rb") as file:
+            reader = _ChecksumReader(file)
+            state = pickle.Unpickler(reader).load()
+            stored, rest = file.read(CHECKSUM_HEX), file.read(1)
+        if reader.checksum.hexdigest().encode() != stored or rest:
+            del state
             raise ValueError("checksum mismatch (partial or damaged file)")
-        state = pickle.loads(payload)
     except Exception as error:  # noqa: BLE001 - any unreadable cache file is rebuilt, never fatal
         logger.warning("Train annotations: cache %s unreadable (%s); building from the json", path, error)
         return None
     logger.info("Train annotations: built state loaded from %s", path)
-    _memory.clear()
     _memory[key] = state
     return state
 
@@ -219,8 +222,9 @@ def load_state(key: str, directory: Path | None) -> Any | None:
 def store_state(key: str, state: Any, directory: Path | None, write: bool) -> None:
     """Keep ``state`` in memory (only the last one) and, with ``write``, on disk.
 
-    The file is written under a temporary name and renamed, so readers never see a partial file; older files beyond
-    :data:`KEEP_FILES` are deleted. A failed write is logged, not raised.
+    The file is written under a temporary name and renamed, so readers never see a partial file; every other cache
+    file in the directory is then deleted (each is as large as the built state, about 11 GB for
+    wholebody_ext_v2_parts). A failed write is logged, not raised.
 
     Args:
         key: :func:`cache_key` of the state.
@@ -263,26 +267,22 @@ def store_state(key: str, state: Any, directory: Path | None, write: bool) -> No
 
 
 def _prune(directory: Path, keep: Path) -> None:
-    """Delete cache files beyond the newest :data:`KEEP_FILES` (``keep`` always stays).
+    """Delete every other cache file and temporary files left by killed writers (``keep`` stays).
 
     Examples:
-        >>> import tempfile, time
+        >>> import tempfile
         >>> directory = Path(tempfile.mkdtemp())
-        >>> for index in range(KEEP_FILES + 2):
-        ...     path = directory / f"{index}.pkl"
-        ...     _ = path.write_bytes(b"x")
-        ...     os.utime(path, (index, index))
-        >>> _prune(directory, keep=directory / "0.pkl")
+        >>> for name in ("old.pkl", "new.pkl", ".new.host.1.tmp"):
+        ...     _ = (directory / name).write_bytes(b"x")
+        >>> _prune(directory, keep=directory / "new.pkl")
         >>> sorted(path.name for path in directory.iterdir())
-        ['0.pkl', '3.pkl', '4.pkl', '5.pkl']
+        ['.new.host.1.tmp', 'new.pkl']
     """
-    for temporary in directory.glob(".*.tmp"):  # left by a process killed while writing
+    for temporary in directory.glob(".*.tmp"):  # a writer still running is younger than STALE_TMP_S
         if time.time() - _mtime(temporary) > STALE_TMP_S:
             temporary.unlink(missing_ok=True)
-    files = sorted(directory.glob("*.pkl"), key=_mtime, reverse=True)
-    newest: Sequence[Path] = [path for path in files if path != keep][: KEEP_FILES - 1]
-    for path in files:
-        if path != keep and path not in newest:
+    for path in directory.glob("*.pkl"):
+        if path != keep:
             path.unlink(missing_ok=True)
 
 
@@ -307,6 +307,42 @@ def _checksum(data: bytes | memoryview = b"") -> Any:
         True
     """
     return hashlib.blake2b(data, digest_size=CHECKSUM_HEX // 2)
+
+
+class _ChecksumReader:
+    """File wrapper for :class:`pickle.Unpickler` that checksums every byte it reads.
+
+    The unpickler reads only up to the pickle's STOP opcode (this wrapper has no ``peek``, so nothing is read
+    ahead), which leaves the file at the stored checksum.
+
+    Examples:
+        >>> import io
+        >>> stream = io.BytesIO(pickle.dumps([1, 2]) + b"tail")
+        >>> reader = _ChecksumReader(stream)
+        >>> pickle.Unpickler(reader).load(), stream.read()
+        ([1, 2], b'tail')
+        >>> reader.checksum.hexdigest() == _checksum(pickle.dumps([1, 2])).hexdigest()
+        True
+    """
+
+    def __init__(self, file: io.BufferedIOBase) -> None:
+        self.file = file
+        self.checksum = _checksum()
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.file.read(size)
+        self.checksum.update(data)
+        return data
+
+    def readinto(self, buffer: Any) -> int:
+        count = self.file.readinto(buffer)
+        self.checksum.update(memoryview(buffer)[:count])
+        return count
+
+    def readline(self, size: int = -1) -> bytes:
+        data = self.file.readline(size)
+        self.checksum.update(data)
+        return data
 
 
 class _ChecksumWriter:

@@ -154,8 +154,10 @@ class TestNeverStale:
     def test_changed_option_rebuilds(self, tmp_path: Path) -> None:
         ann_file = write_keypoint_coco(tmp_path)
         build(tmp_path, ann_file)
+        (first_file,) = cache_files(ann_file)
         _, built = build(tmp_path, ann_file, include_masks=True)
-        assert (built, len(cache_files(ann_file))) == (1, 2)
+        (second_file,) = cache_files(ann_file)  # the other key's file is deleted: one cache file per directory
+        assert (built, second_file != first_file) == (1, True)
 
     def test_changed_builder_code_rebuilds(self, tmp_path: Path) -> None:
         ann_file = write_keypoint_coco(tmp_path)
@@ -188,6 +190,27 @@ class TestNeverStale:
         second, built = build(tmp_path, ann_file)
         assert built == 1
         assert_same_dataset(first, second)
+
+
+    def test_load_streams_the_file(self, tmp_path: Path) -> None:
+        ann_file = write_keypoint_coco(tmp_path)
+        first, _ = build(tmp_path, ann_file)
+        key = next(iter(coco_cache._memory))
+        coco_cache._memory.clear()
+        directory = ann_file.parent / coco_cache.CACHE_DIR_NAME
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("whole-file read")):
+            state = coco_cache.load_state(key, directory)
+        assert state is not None and state[1] == first.ids
+
+    def test_trailing_bytes_are_rejected(self, tmp_path: Path) -> None:
+        ann_file = write_keypoint_coco(tmp_path)
+        build(tmp_path, ann_file)
+        coco_cache._memory.clear()
+        (name,) = cache_files(ann_file)
+        with (ann_file.parent / coco_cache.CACHE_DIR_NAME / name).open("ab") as file:
+            file.write(b"x")
+        _, built = build(tmp_path, ann_file)
+        assert built == 1
 
 
 class TestCacheLocation:
