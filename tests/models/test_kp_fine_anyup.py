@@ -152,7 +152,8 @@ class TestWindowAttention:
     def test_window_index_is_the_paper_mask(self, size: int, key_size: int, ratio: float) -> None:
         index, valid = window_index(size, size, key_size, key_size, ratio, "cpu")
         allowed = torch.zeros(size * size, key_size * key_size, dtype=torch.bool)
-        allowed.scatter_(1, index, valid)
+        query = torch.arange(size * size)[:, None].expand_as(index)
+        allowed[query[valid], index[valid]] = True
         assert torch.equal(allowed, ~compute_attention_mask(size, size, key_size, key_size, ratio))
         assert int(valid.sum()) == int(allowed.sum())
 
