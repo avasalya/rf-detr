@@ -204,6 +204,43 @@ class TestPartFineMapAnyUp:
         with pytest.raises(ValueError, match="anyup_window needs anyup"):
             PartFineMap(HIDDEN, 4, inplanes=4, anyup_window=0.025)
 
+    def test_gated_starts_as_the_bilinear_map(self) -> None:
+        """Gate 0: the output is the bilinear fine map with the same stem and fuse weights."""
+        torch.manual_seed(0)
+        gated = PartFineMap(HIDDEN, 4, inplanes=4, anyup=True, anyup_gated=True).eval()
+        plain = PartFineMap(HIDDEN, 4, inplanes=4).eval()
+        plain.load_state_dict({k: v for k, v in gated.state_dict().items() if k in plain.state_dict()})
+        image, semantic = _maps()
+        with torch.no_grad():
+            torch.testing.assert_close(gated(image, semantic), plain(image, semantic))
+
+    def test_gate_one_gives_the_anyup_map(self) -> None:
+        """Gate 1 in every channel: the output of the ungated AnyUp fine map with the same weights."""
+        torch.manual_seed(0)
+        gated = PartFineMap(HIDDEN, 4, inplanes=4, anyup=True, anyup_gated=True).eval()
+        ungated = PartFineMap(HIDDEN, 4, inplanes=4, anyup=True).eval()
+        ungated.load_state_dict({k: v for k, v in gated.state_dict().items() if k != "anyup_gate"})
+        assert gated.anyup_gate is not None
+        with torch.no_grad():
+            gated.anyup_gate.fill_(1.0)
+        image, semantic = _maps()
+        with torch.no_grad():
+            torch.testing.assert_close(gated(image, semantic), ungated(image, semantic))
+
+    def test_gate_trains_with_frozen_anyup(self) -> None:
+        """At the start (gate 0) the gate gets a gradient; frozen AnyUp gets none."""
+        torch.manual_seed(0)
+        module = PartFineMap(HIDDEN, 4, inplanes=4, anyup=True, anyup_frozen=True, anyup_gated=True).train()
+        image, semantic = _maps()
+        module(image, semantic).square().sum().backward()
+        assert module.anyup_gate is not None and module.anyup_gate.grad is not None
+        assert bool(module.anyup_gate.grad.abs().sum() > 0)
+        assert module.anyup is not None and all(p.grad is None for p in module.anyup.parameters())
+
+    def test_gated_needs_anyup(self) -> None:
+        with pytest.raises(ValueError, match="anyup_gated needs anyup"):
+            PartFineMap(HIDDEN, 4, inplanes=4, anyup_gated=True)
+
     def test_load_anyup_is_strict_and_exact(self, tmp_path: Path) -> None:
         """``load_anyup`` puts every tensor of the file into AnyUp."""
         state = _saved_anyup(tmp_path / "anyup.pth")
@@ -287,6 +324,11 @@ class TestTransformerAnyUp:
         assert fine.kp_fine_map is not None and isinstance(fine.kp_fine_map.anyup, AnyUp)
         assert _transformer(4).kp_fine_map.anyup is None
 
+    def test_gated_reaches_the_fine_map(self) -> None:
+        fine = _transformer(4, keypoint_fine_anyup=True, keypoint_fine_anyup_gated=True)
+        assert fine.kp_fine_map is not None and fine.kp_fine_map.anyup_gate is not None
+        assert _transformer(4, keypoint_fine_anyup=True).kp_fine_map.anyup_gate is None
+
     def test_window_reaches_the_fine_map(self) -> None:
         fine = _transformer(4, keypoint_fine_anyup=True, keypoint_fine_anyup_window=0.025)
         assert fine.kp_fine_map is not None and fine.kp_fine_map.anyup is not None
@@ -338,12 +380,16 @@ class TestConfig:
     def test_reaches_the_model_builder(self) -> None:
         """The fields go into the namespace the model is built from."""
         fields = {"keypoint_fine_anyup", "keypoint_fine_anyup_weights", "keypoint_fine_anyup_frozen",
-                  "keypoint_fine_anyup_window"}
+                  "keypoint_fine_anyup_window", "keypoint_fine_anyup_gated"}
         assert fields <= set(_MC_NAMESPACE_FIELDS)
 
     def test_frozen_needs_anyup(self) -> None:
         with pytest.raises(ValueError, match="keypoint_fine_anyup_frozen needs keypoint_fine_anyup"):
             RFDETRKeypointPreviewConfig(pretrain_weights=None, keypoint_fine_stride=4, keypoint_fine_anyup_frozen=True)
+
+    def test_gated_needs_anyup(self) -> None:
+        with pytest.raises(ValueError, match="keypoint_fine_anyup_gated needs keypoint_fine_anyup"):
+            RFDETRKeypointPreviewConfig(pretrain_weights=None, keypoint_fine_stride=4, keypoint_fine_anyup_gated=True)
 
     def test_window_needs_anyup(self) -> None:
         with pytest.raises(ValueError, match="keypoint_fine_anyup_window needs keypoint_fine_anyup"):

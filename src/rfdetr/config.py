@@ -883,6 +883,10 @@ class ModelConfig(BaseConfig):
     # paper trains with 16 x 16 keys (224 px images, patch 14: AnyUp config/base.yaml), where 0.1 gives each output
     # about 14 keys; on a 56 x 56 keypoint map 0.1 gives 136 and 0.025 gives 13. Needs keypoint_fine_anyup.
     keypoint_fine_anyup_window: float | None = None
+    # Gate AnyUp into the bilinear resize: bilinear + gate * (AnyUp - bilinear), one gate per channel starting at 0,
+    # so the start is the bilinear map the decoder was trained on (zero-initialised start as ControlNet's zero
+    # convolutions, ICCV 2023, https://arxiv.org/abs/2302.05543). Needs keypoint_fine_anyup.
+    keypoint_fine_anyup_gated: bool = False
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -948,6 +952,8 @@ class ModelConfig(BaseConfig):
             raise ValueError("keypoint_fine_anyup and keypoint_fine_guided cannot both be set (two upsamplers).")
         if self.keypoint_fine_anyup_frozen and not self.keypoint_fine_anyup:
             raise ValueError("keypoint_fine_anyup_frozen needs keypoint_fine_anyup.")
+        if self.keypoint_fine_anyup_gated and not self.keypoint_fine_anyup:
+            raise ValueError("keypoint_fine_anyup_gated needs keypoint_fine_anyup.")
         if self.keypoint_fine_anyup_window is not None:
             if not self.keypoint_fine_anyup:
                 raise ValueError("keypoint_fine_anyup_window needs keypoint_fine_anyup.")

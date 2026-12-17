@@ -70,6 +70,7 @@ class BuilderArgs(Protocol):
     keypoint_fine_anyup_weights: str | None
     keypoint_fine_anyup_frozen: bool
     keypoint_fine_anyup_window: float | None
+    keypoint_fine_anyup_gated: bool
     keypoint_part_branch_freeze: bool
     keypoint_part_branch_tune_blocks: list[int] | None
     dual_projector: bool

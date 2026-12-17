@@ -59,6 +59,11 @@ class PartFineMap(nn.Module):
             paper's downstream evaluation trains only a probe on the upsampled features (Sec. 5.1).
         anyup_window: AnyUp's attention window (``window_ratio``, a fraction of the image per side); None keeps the
             paper's 0.1. The weights do not depend on it.
+        anyup_gated: Mix AnyUp into the bilinear resize through a per-channel gate that starts at 0 (``anyup_gate``):
+            ``bilinear + gate * (AnyUp - bilinear)``. The start is then the bilinear map the decoder was trained on,
+            and training sets how much of AnyUp each channel takes (the zero-initialised start of ControlNet's zero
+            convolutions, "Adding Conditional Control to Text-to-Image Diffusion Models", ICCV 2023,
+            https://arxiv.org/abs/2302.05543; as ``guide_gate`` here). Needs ``anyup``.
     """
 
     def __init__(
@@ -70,6 +75,7 @@ class PartFineMap(nn.Module):
         anyup: bool = False,
         anyup_frozen: bool = False,
         anyup_window: float | None = None,
+        anyup_gated: bool = False,
     ) -> None:
         super().__init__()
         if stride not in PART_FINE_STRIDES:
@@ -80,6 +86,8 @@ class PartFineMap(nn.Module):
             raise ValueError("part fine map: anyup_frozen needs anyup=True")
         if anyup_window is not None and not anyup:
             raise ValueError("part fine map: anyup_window needs anyup=True")
+        if anyup_gated and not anyup:
+            raise ValueError("part fine map: anyup_gated needs anyup=True")
         self.dim = dim
         self.stride = stride
         # Image -> stride 4.
@@ -127,6 +135,7 @@ class PartFineMap(nn.Module):
             self.anyup = AnyUp(**window)  # type: ignore[no-untyped-call]
             if anyup_frozen:
                 self.anyup.requires_grad_(False)
+        self.anyup_gate: nn.Parameter | None = nn.Parameter(torch.zeros(dim)) if anyup_gated else None
         self._export = False
 
     def export(self) -> None:
@@ -182,6 +191,9 @@ class PartFineMap(nn.Module):
             size = (detail.shape[-2], detail.shape[-1])
         if self.anyup is not None:
             resized = self.anyup(image, semantic, output_size=size)
+            if self.anyup_gate is not None:
+                bilinear = F.interpolate(semantic, size=size, mode="bilinear", align_corners=False)
+                resized = bilinear + self.anyup_gate.view(1, -1, 1, 1).to(resized.dtype) * (resized - bilinear)
         else:
             resized = F.interpolate(semantic, size=size, mode="bilinear", align_corners=False)
         if self.guide_gate is not None:
