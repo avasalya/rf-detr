@@ -130,9 +130,12 @@ class PartFineMap(nn.Module):
         self.anyup: nn.Module | None = None
         if anyup:
             from rfdetr.models.anyup.model import AnyUp
+            from rfdetr.models.anyup_window import use_window_attention
 
             window = {} if anyup_window is None else {"window_ratio": anyup_window}
             self.anyup = AnyUp(**window)  # type: ignore[no-untyped-call]
+            # Same output and weights, computed inside the windows only (the dense masked attention ran out of memory).
+            use_window_attention(self.anyup)
             if anyup_frozen:
                 self.anyup.requires_grad_(False)
         self.anyup_gate: nn.Parameter | None = nn.Parameter(torch.zeros(dim)) if anyup_gated else None

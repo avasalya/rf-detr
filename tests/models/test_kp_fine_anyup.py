@@ -23,7 +23,9 @@ import rfdetr.models.anyup as anyup_package
 from rfdetr._namespace import _MC_NAMESPACE_FIELDS
 from rfdetr.config import RFDETRKeypointPreviewConfig
 from rfdetr.models.anyup.layers.attention import CrossAttentionBlock
+from rfdetr.models.anyup.layers.attention.attention_masking import compute_attention_mask
 from rfdetr.models.anyup.model import AnyUp
+from rfdetr.models.anyup_window import WindowCrossAttentionBlock, use_window_attention, window_index
 from rfdetr.models.part_fine_map import ANYUP_PAPER_WEIGHTS, PartFineMap
 from rfdetr.models.weights import load_anyup_start_weights
 from tests.models.test_kp_fine_map import KEYPOINT_TOKENS, _inputs, _transformer
@@ -109,6 +111,112 @@ class TestVendoredCode:
         assert isinstance(anyup.cross_decode, CrossAttentionBlock)
         assert anyup.qk_dim == 128 and anyup.window_ratio == 0.1
         assert anyup.cross_decode.cross_attn.attention.num_heads == 4
+
+
+def _blocks(ratio: float) -> tuple[CrossAttentionBlock, WindowCrossAttentionBlock]:
+    """``(the paper's dense block, the window block)`` with the same random weights (AnyUp's sizes: 128, 4 heads).
+
+    Examples:
+        >>> dense, window = _blocks(0.1)
+        >>> window.window_ratio
+        0.1
+    """
+    torch.manual_seed(3)
+    dense = CrossAttentionBlock(128, 4, window_ratio=ratio)
+    for parameter in dense.parameters():
+        torch.nn.init.normal_(parameter, std=0.2)
+    window = WindowCrossAttentionBlock(128, 4, window_ratio=ratio)
+    window.load_state_dict(dense.state_dict())
+    return dense, window
+
+
+def _qkv(size: int, key_size: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(q, k, v)``: batch 2, 128-channel queries on ``size`` x ``size``, keys and 16-channel values on ``key_size``.
+
+    Examples:
+        >>> [tuple(t.shape) for t in _qkv(6, 3)]
+        [(2, 128, 6, 6), (2, 128, 3, 3), (2, 16, 3, 3)]
+    """
+    torch.manual_seed(4)
+    q = torch.randn(2, 128, size, size)
+    return q, torch.randn(2, 128, key_size, key_size), torch.randn(2, 16, key_size, key_size)
+
+
+WINDOW_CASES = [(12, 4, 0.1), (24, 8, 0.1), (24, 8, 0.3), (30, 10, 0.025)]
+
+
+class TestWindowAttention:
+    """The window block gives the paper's dense masked attention output and gradients."""
+
+    @pytest.mark.parametrize(("size", "key_size", "ratio"), WINDOW_CASES)
+    def test_window_index_is_the_paper_mask(self, size: int, key_size: int, ratio: float) -> None:
+        index, valid = window_index(size, size, key_size, key_size, ratio, "cpu")
+        allowed = torch.zeros(size * size, key_size * key_size, dtype=torch.bool)
+        allowed.scatter_(1, index, valid)
+        assert torch.equal(allowed, ~compute_attention_mask(size, size, key_size, key_size, ratio))
+        assert int(valid.sum()) == int(allowed.sum())
+
+    @pytest.mark.parametrize(("size", "key_size", "ratio"), WINDOW_CASES)
+    def test_same_output_as_the_paper(self, size: int, key_size: int, ratio: float) -> None:
+        dense, window = _blocks(ratio)
+        q, k, v = _qkv(size, key_size)
+        with torch.no_grad():
+            torch.testing.assert_close(window(q, k, v), dense(q, k, v), atol=1e-5, rtol=1e-4)
+
+    def test_chunks_do_not_change_the_output(self) -> None:
+        _, window = _blocks(0.1)
+        q, k, v = _qkv(24, 8)
+        with torch.no_grad():
+            torch.testing.assert_close(window(q, k, v, q_chunk_size=7), window(q, k, v), atol=1e-6, rtol=1e-5)
+
+    def test_same_gradients_as_the_paper(self) -> None:
+        dense, window = _blocks(0.1)
+        grads = []
+        for block in (dense, window):
+            q, k, v = (t.requires_grad_(True) for t in _qkv(24, 8))
+            block(q, k, v).square().sum().backward()
+            grads.append([q.grad, k.grad, v.grad] + [p.grad for p in block.parameters()])
+        for ours, paper in zip(grads[1], grads[0]):
+            if paper is None:  # the output projection: unused by the paper's block (only the weights are applied)
+                assert ours is None
+                continue
+            assert ours is not None
+            torch.testing.assert_close(ours, paper, atol=1e-4, rtol=1e-3)
+
+    def test_attention_map_request_runs_the_paper_code(self) -> None:
+        dense, window = _blocks(0.1)
+        q, k, v = _qkv(12, 4)
+        with torch.no_grad():
+            torch.testing.assert_close(window(q, k, v, store_attn=True), dense(q, k, v), atol=1e-5, rtol=1e-4)
+
+    def test_swap_keeps_the_weights(self) -> None:
+        torch.manual_seed(0)
+        anyup = AnyUp()  # type: ignore[no-untyped-call]
+        before = {key: value.clone() for key, value in anyup.state_dict().items()}
+        use_window_attention(anyup)
+        assert isinstance(anyup.cross_decode, WindowCrossAttentionBlock)
+        assert anyup.cross_decode.window_ratio == anyup.window_ratio
+        after = anyup.state_dict()
+        assert set(after) == set(before)
+        for key, value in before.items():
+            assert torch.equal(after[key], value), key
+
+    def test_fine_map_uses_the_window_block(self) -> None:
+        anyup = _module().anyup
+        assert anyup is not None and isinstance(anyup.cross_decode, WindowCrossAttentionBlock)
+
+    def test_fine_map_output_is_the_paper_anyup(self) -> None:
+        """The fine map's AnyUp gives the output of the paper's AnyUp (dense block) with the same weights."""
+        module = _module()
+        assert module.anyup is not None
+        paper = AnyUp()  # type: ignore[no-untyped-call]
+        paper.load_state_dict(module.anyup.state_dict())
+        image, semantic = _maps()
+        size = module.output_size((IMAGE, IMAGE))
+        with torch.no_grad():
+            ours = module.anyup(image, semantic, output_size=size)
+            expected = paper(image, semantic, output_size=size)
+        torch.testing.assert_close(ours, expected, atol=1e-5, rtol=1e-4)
 
 
 class TestPartFineMapAnyUp:
