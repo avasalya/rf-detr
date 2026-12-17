@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import pytest
 
-from rfdetr.datasets import coco_cache
+from rfdetr.datasets import coco_cache, coco_manifest
 from rfdetr.datasets.coco import CocoDetection, SerializedRecords
 from tests.datasets.test_coco_serialized import assert_same_sample, write_keypoint_coco
 
@@ -29,6 +29,7 @@ def fresh_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Each test starts with an empty in-memory cache and the disk cache next to its annotation file."""
     monkeypatch.delenv(coco_cache.CACHE_DIR_ENV, raising=False)
     coco_cache._memory.clear()
+    coco_cache._digests.clear()
     with patch("rfdetr.datasets.coco._is_launcher_main_process", return_value=True):  # this process writes
         yield
     coco_cache._memory.clear()
@@ -114,17 +115,33 @@ class TestBuildOnce:
 
 
 class TestNeverStale:
-    def test_changed_annotation_file_rebuilds(self, tmp_path: Path) -> None:
+    def test_same_size_same_time_edit_rebuilds(self, tmp_path: Path) -> None:
         ann_file = write_keypoint_coco(tmp_path)
         build(tmp_path, ann_file)
+        before = ann_file.stat()
         data = json.loads(ann_file.read_text())
         data["annotations"][0]["bbox"] = [2.0, 2.0, 9.5, 7.25]
         ann_file.write_text(json.dumps(data))
-        stat = ann_file.stat()
-        os.utime(ann_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        os.utime(ann_file, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert (ann_file.stat().st_size, ann_file.stat().st_mtime_ns) == (before.st_size, before.st_mtime_ns)
         changed, built = build(tmp_path, ann_file)
         assert built == 1
         assert changed[0][1]["boxes"][0, 0].item() == 2.0
+
+    def test_touched_but_unchanged_file_still_hits(self, tmp_path: Path) -> None:
+        ann_file = write_keypoint_coco(tmp_path)
+        build(tmp_path, ann_file)
+        coco_cache._memory.clear()
+        stat = ann_file.stat()
+        os.utime(ann_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        _, built = build(tmp_path, ann_file)
+        assert built == 0
+
+    def test_library_versions_are_in_the_key(self, tmp_path: Path) -> None:
+        ann_file = write_keypoint_coco(tmp_path)
+        key = coco_cache.cache_key(ann_file, {}, [])
+        with patch.object(coco_cache, "library_versions", return_value=[("numpy", "0")]):
+            assert coco_cache.cache_key(ann_file, {}, []) != key
 
     def test_changed_option_rebuilds(self, tmp_path: Path) -> None:
         ann_file = write_keypoint_coco(tmp_path)
@@ -146,6 +163,20 @@ class TestNeverStale:
         coco_cache._memory.clear()
         (name,) = cache_files(ann_file)
         (ann_file.parent / coco_cache.CACHE_DIR_NAME / name).write_bytes(b"truncated")
+        second, built = build(tmp_path, ann_file)
+        assert built == 1
+        assert_same_dataset(first, second)
+
+
+    def test_damaged_cache_file_rebuilds(self, tmp_path: Path) -> None:
+        ann_file = write_keypoint_coco(tmp_path)
+        first, _ = build(tmp_path, ann_file)
+        coco_cache._memory.clear()
+        (name,) = cache_files(ann_file)
+        path = ann_file.parent / coco_cache.CACHE_DIR_NAME / name
+        data = bytearray(path.read_bytes())
+        data[len(data) // 2] ^= 0xFF
+        path.write_bytes(bytes(data))
         second, built = build(tmp_path, ann_file)
         assert built == 1
         assert_same_dataset(first, second)
@@ -182,9 +213,11 @@ class TestCacheLocation:
 
     def test_manifest_key_covers_its_source_files(self, tmp_path: Path) -> None:
         source = write_keypoint_coco(tmp_path)
-        manifest = tmp_path / "manifest.json"
+        manifest = tmp_path / coco_manifest.MANIFEST_NAME
         manifest.write_text(json.dumps({"sources": [{"file": source.name}]}))
         key = coco_cache.cache_key(manifest, {}, [])
-        stat = source.stat()
-        os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        source.write_text(source.read_text().replace('"area": 53.1', '"area": 53.2'))
         assert coco_cache.cache_key(manifest, {}, []) != key
+
+    def test_manifest_name_matches_the_loader(self) -> None:
+        assert coco_cache.MANIFEST_NAME == coco_manifest.MANIFEST_NAME

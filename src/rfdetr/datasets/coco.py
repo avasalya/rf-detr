@@ -44,6 +44,7 @@ from torch import Tensor
 from torchvision.transforms.v2 import ToDtype, ToImage
 
 from rfdetr.config import AugmentationBackend, MultiScale
+from rfdetr.datasets import coco_cache, coco_manifest
 from rfdetr.datasets._aug_utils import _warn_keypoint_hflip_disabled, resolve_keypoint_flip_pairs
 from rfdetr.datasets._torchvision import (
     Compose,
@@ -55,7 +56,6 @@ from rfdetr.datasets._torchvision import (
     Resize,
 )
 from rfdetr.datasets.aug_configs import AUG_CONFIG
-from rfdetr.datasets import coco_cache, coco_manifest
 from rfdetr.datasets.coco_manifest import MANIFEST_NAME, is_manifest, load_manifest_coco
 from rfdetr.datasets.io_utils import decode_image
 from rfdetr.datasets.kornia_transforms import is_gpu_postprocess, resolve_backend_for_build
@@ -786,7 +786,6 @@ class CocoDetection(torchvision.datasets.CocoDetection):  # type: ignore[misc]
                 "num_keypoints_per_class": None if num_keypoints_per_class is None else list(num_keypoints_per_class),
                 "remap_category_ids": remap_category_ids,
                 "cat2label": None if cat2label is None else sorted(cat2label.items()),
-                "torchvision": torchvision.__version__,
             }
             key = coco_cache.cache_key(ann_file, options, [__file__, coco_manifest.__file__])
             directory = coco_cache.cache_dir(ann_file)
