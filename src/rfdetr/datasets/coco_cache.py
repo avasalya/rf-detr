@@ -183,6 +183,7 @@ def load_state(key: str, directory: Path | None) -> Any | None:
 
     Examples:
         >>> import tempfile
+        >>> logger.disabled = True  # the log lines are not part of the example
         >>> directory = Path(tempfile.mkdtemp())
         >>> load_state("k", directory) is None
         True
@@ -190,6 +191,7 @@ def load_state(key: str, directory: Path | None) -> Any | None:
         >>> _memory.clear()
         >>> load_state("k", directory)
         ('state',)
+        >>> logger.disabled = False
     """
     if key in _memory:
         logger.info("Train annotations: built state reused from memory (%s)", key[:12])
@@ -228,10 +230,12 @@ def store_state(key: str, state: Any, directory: Path | None, write: bool) -> No
 
     Examples:
         >>> import tempfile
+        >>> logger.disabled = True  # the log line is not part of the example
         >>> directory = Path(tempfile.mkdtemp())
         >>> store_state("k", [1], directory, write=True)
         >>> sorted(path.name for path in directory.iterdir())
         ['k.pkl']
+        >>> logger.disabled = False
     """
     _memory.clear()
     _memory[key] = state
