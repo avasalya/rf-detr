@@ -876,6 +876,9 @@ class ModelConfig(BaseConfig):
     keypoint_fine_anyup_weights: str | None = (
         "https://github.com/wimmerth/anyup/releases/download/checkpoint/anyup_paper.pth"
     )
+    # AnyUp's weights do not train; the gradient still passes through it. The paper's downstream evaluation trains
+    # only a probe on AnyUp's output (Sec. 5.1). Needs keypoint_fine_anyup.
+    keypoint_fine_anyup_frozen: bool = False
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -939,6 +942,8 @@ class ModelConfig(BaseConfig):
             raise ValueError("keypoint_fine_anyup needs keypoint_fine_stride.")
         if self.keypoint_fine_anyup and self.keypoint_fine_guided:
             raise ValueError("keypoint_fine_anyup and keypoint_fine_guided cannot both be set (two upsamplers).")
+        if self.keypoint_fine_anyup_frozen and not self.keypoint_fine_anyup:
+            raise ValueError("keypoint_fine_anyup_frozen needs keypoint_fine_anyup.")
         if self.keypoint_fine_stride and self.keypoint_part_branch and self.keypoint_part_branch_freeze:
             raise ValueError(
                 "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False (the keypoint "

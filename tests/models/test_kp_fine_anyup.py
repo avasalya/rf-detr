@@ -163,6 +163,23 @@ class TestPartFineMapAnyUp:
         for weight in weights:
             assert weight.grad is not None and bool(weight.grad.abs().sum() > 0)
 
+    def test_frozen_anyup_passes_the_gradient_on(self) -> None:
+        """Frozen: no AnyUp weight requires a gradient, the semantic map still gets one through AnyUp."""
+        torch.manual_seed(0)
+        module = PartFineMap(HIDDEN, 4, inplanes=4, anyup=True, anyup_frozen=True).train()
+        assert module.anyup is not None
+        assert not any(parameter.requires_grad for parameter in module.anyup.parameters())
+        assert module.fuse.weight.requires_grad and module.stem[0].weight.requires_grad
+        image, semantic = _maps()
+        semantic.requires_grad_(True)
+        module(image, semantic).square().sum().backward()
+        assert all(parameter.grad is None for parameter in module.anyup.parameters())
+        assert semantic.grad is not None and bool(semantic.grad.abs().sum() > 0)
+
+    def test_frozen_needs_anyup(self) -> None:
+        with pytest.raises(ValueError, match="anyup_frozen needs anyup"):
+            PartFineMap(HIDDEN, 4, inplanes=4, anyup_frozen=True)
+
     def test_load_anyup_is_strict_and_exact(self, tmp_path: Path) -> None:
         """``load_anyup`` puts every tensor of the file into AnyUp."""
         state = _saved_anyup(tmp_path / "anyup.pth")
@@ -246,6 +263,11 @@ class TestTransformerAnyUp:
         assert fine.kp_fine_map is not None and isinstance(fine.kp_fine_map.anyup, AnyUp)
         assert _transformer(4).kp_fine_map.anyup is None
 
+    def test_frozen_reaches_the_fine_map(self) -> None:
+        fine = _transformer(4, keypoint_fine_anyup=True, keypoint_fine_anyup_frozen=True)
+        assert fine.kp_fine_map is not None and fine.kp_fine_map.anyup is not None
+        assert not any(parameter.requires_grad for parameter in fine.kp_fine_map.anyup.parameters())
+
     def test_image_changes_the_keypoint_tokens_at_the_start(self) -> None:
         """With AnyUp the image guides the fine map from the start (bilinear: no effect before training)."""
         torch.manual_seed(0)
@@ -285,8 +307,13 @@ class TestConfig:
         assert config.keypoint_fine_anyup and config.keypoint_fine_anyup_weights == "/weights/anyup_paper.pth"
 
     def test_reaches_the_model_builder(self) -> None:
-        """Both fields go into the namespace the model is built from."""
-        assert {"keypoint_fine_anyup", "keypoint_fine_anyup_weights"} <= set(_MC_NAMESPACE_FIELDS)
+        """The fields go into the namespace the model is built from."""
+        fields = {"keypoint_fine_anyup", "keypoint_fine_anyup_weights", "keypoint_fine_anyup_frozen"}
+        assert fields <= set(_MC_NAMESPACE_FIELDS)
+
+    def test_frozen_needs_anyup(self) -> None:
+        with pytest.raises(ValueError, match="keypoint_fine_anyup_frozen needs keypoint_fine_anyup"):
+            RFDETRKeypointPreviewConfig(pretrain_weights=None, keypoint_fine_stride=4, keypoint_fine_anyup_frozen=True)
 
     def test_needs_the_fine_map(self) -> None:
         with pytest.raises(ValueError, match="keypoint_fine_anyup needs keypoint_fine_stride"):

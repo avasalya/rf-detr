@@ -55,14 +55,26 @@ class PartFineMap(nn.Module):
         anyup: Upsample the semantic map with AnyUp in place of bilinear interpolation: the paper's model
             (``AnyUp()``, the arguments of the paper's ``hubconf.anyup``: plain windowed attention, no NATTEN). Its
             weights start at AnyUp's own initialisation; ``load_anyup`` loads the released ones. Not with ``guided``.
+        anyup_frozen: AnyUp's weights do not train (the gradient still passes through it to the semantic map). The
+            paper's downstream evaluation trains only a probe on the upsampled features (Sec. 5.1).
     """
 
-    def __init__(self, dim: int, stride: int, inplanes: int = 32, guided: bool = False, anyup: bool = False) -> None:
+    def __init__(
+        self,
+        dim: int,
+        stride: int,
+        inplanes: int = 32,
+        guided: bool = False,
+        anyup: bool = False,
+        anyup_frozen: bool = False,
+    ) -> None:
         super().__init__()
         if stride not in PART_FINE_STRIDES:
             raise ValueError(f"part fine map: stride must be one of {PART_FINE_STRIDES}, got {stride}")
         if guided and anyup:
             raise ValueError("part fine map: guided and anyup are two upsamplers of the same map; pick one")
+        if anyup_frozen and not anyup:
+            raise ValueError("part fine map: anyup_frozen needs anyup=True")
         self.dim = dim
         self.stride = stride
         # Image -> stride 4.
@@ -107,6 +119,8 @@ class PartFineMap(nn.Module):
             from rfdetr.models.anyup.model import AnyUp
 
             self.anyup = AnyUp()  # type: ignore[no-untyped-call]
+            if anyup_frozen:
+                self.anyup.requires_grad_(False)
         self._export = False
 
     def export(self) -> None:
