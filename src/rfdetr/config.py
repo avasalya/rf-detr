@@ -879,6 +879,10 @@ class ModelConfig(BaseConfig):
     # AnyUp's weights do not train; the gradient still passes through it. The paper's downstream evaluation trains
     # only a probe on AnyUp's output (Sec. 5.1). Needs keypoint_fine_anyup.
     keypoint_fine_anyup_frozen: bool = False
+    # AnyUp's attention window, as a fraction of the image per side (its window_ratio). None = the paper's 0.1. The
+    # paper trains with 16 x 16 keys (224 px images, patch 14: AnyUp config/base.yaml), where 0.1 gives each output
+    # about 14 keys; on a 56 x 56 keypoint map 0.1 gives 136 and 0.025 gives 13. Needs keypoint_fine_anyup.
+    keypoint_fine_anyup_window: float | None = None
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -944,6 +948,12 @@ class ModelConfig(BaseConfig):
             raise ValueError("keypoint_fine_anyup and keypoint_fine_guided cannot both be set (two upsamplers).")
         if self.keypoint_fine_anyup_frozen and not self.keypoint_fine_anyup:
             raise ValueError("keypoint_fine_anyup_frozen needs keypoint_fine_anyup.")
+        if self.keypoint_fine_anyup_window is not None:
+            if not self.keypoint_fine_anyup:
+                raise ValueError("keypoint_fine_anyup_window needs keypoint_fine_anyup.")
+            if not 0 < self.keypoint_fine_anyup_window <= 1:
+                window = self.keypoint_fine_anyup_window
+                raise ValueError(f"keypoint_fine_anyup_window must be in (0, 1], got {window}.")
         if self.keypoint_fine_stride and self.keypoint_part_branch and self.keypoint_part_branch_freeze:
             raise ValueError(
                 "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False (the keypoint "

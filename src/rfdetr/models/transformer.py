@@ -315,6 +315,7 @@ class Transformer(nn.Module):
         keypoint_fine_guided: bool = False,
         keypoint_fine_anyup: bool = False,
         keypoint_fine_anyup_frozen: bool = False,
+        keypoint_fine_anyup_window: float | None = None,
         keypoint_part_regions: Sequence[Sequence[int]] | None = None,
     ) -> None:
         super().__init__()
@@ -544,6 +545,7 @@ class Transformer(nn.Module):
                 guided=bool(keypoint_fine_guided),
                 anyup=bool(keypoint_fine_anyup),
                 anyup_frozen=bool(keypoint_fine_anyup_frozen),
+                anyup_window=keypoint_fine_anyup_window,
             )
 
         self._export = False
@@ -2892,6 +2894,7 @@ def build_transformer(args: BuilderArgs) -> Transformer:
         keypoint_fine_guided=getattr(args, "keypoint_fine_guided", False),
         keypoint_fine_anyup=getattr(args, "keypoint_fine_anyup", False),
         keypoint_fine_anyup_frozen=getattr(args, "keypoint_fine_anyup_frozen", False),
+        keypoint_fine_anyup_window=getattr(args, "keypoint_fine_anyup_window", None),
     )
 
 

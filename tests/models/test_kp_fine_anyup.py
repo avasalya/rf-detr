@@ -180,6 +180,30 @@ class TestPartFineMapAnyUp:
         with pytest.raises(ValueError, match="anyup_frozen needs anyup"):
             PartFineMap(HIDDEN, 4, inplanes=4, anyup_frozen=True)
 
+    def test_window_defaults_to_the_paper(self) -> None:
+        module = PartFineMap(HIDDEN, 4, inplanes=4, anyup=True)
+        assert module.anyup is not None and module.anyup.cross_decode.window_ratio == 0.1
+
+    def test_window_reaches_the_attention(self) -> None:
+        """The window ratio is the one AnyUp's attention uses; the weights are the same set of tensors."""
+        module = PartFineMap(HIDDEN, 4, inplanes=4, anyup=True, anyup_window=0.025)
+        assert module.anyup is not None and module.anyup.cross_decode.window_ratio == 0.025
+        assert set(module.anyup.state_dict()) == set(AnyUp().state_dict())  # type: ignore[no-untyped-call]
+
+    def test_window_changes_the_output(self) -> None:
+        """Same weights, smaller window: a different fine map."""
+        torch.manual_seed(0)
+        wide = PartFineMap(HIDDEN, 4, inplanes=4, anyup=True).eval()
+        narrow = PartFineMap(HIDDEN, 4, inplanes=4, anyup=True, anyup_window=0.025).eval()
+        narrow.load_state_dict(wide.state_dict())
+        image, semantic = _maps()
+        with torch.no_grad():
+            assert not torch.allclose(wide(image, semantic), narrow(image, semantic))
+
+    def test_window_needs_anyup(self) -> None:
+        with pytest.raises(ValueError, match="anyup_window needs anyup"):
+            PartFineMap(HIDDEN, 4, inplanes=4, anyup_window=0.025)
+
     def test_load_anyup_is_strict_and_exact(self, tmp_path: Path) -> None:
         """``load_anyup`` puts every tensor of the file into AnyUp."""
         state = _saved_anyup(tmp_path / "anyup.pth")
@@ -263,6 +287,11 @@ class TestTransformerAnyUp:
         assert fine.kp_fine_map is not None and isinstance(fine.kp_fine_map.anyup, AnyUp)
         assert _transformer(4).kp_fine_map.anyup is None
 
+    def test_window_reaches_the_fine_map(self) -> None:
+        fine = _transformer(4, keypoint_fine_anyup=True, keypoint_fine_anyup_window=0.025)
+        assert fine.kp_fine_map is not None and fine.kp_fine_map.anyup is not None
+        assert fine.kp_fine_map.anyup.cross_decode.window_ratio == 0.025
+
     def test_frozen_reaches_the_fine_map(self) -> None:
         fine = _transformer(4, keypoint_fine_anyup=True, keypoint_fine_anyup_frozen=True)
         assert fine.kp_fine_map is not None and fine.kp_fine_map.anyup is not None
@@ -308,12 +337,27 @@ class TestConfig:
 
     def test_reaches_the_model_builder(self) -> None:
         """The fields go into the namespace the model is built from."""
-        fields = {"keypoint_fine_anyup", "keypoint_fine_anyup_weights", "keypoint_fine_anyup_frozen"}
+        fields = {"keypoint_fine_anyup", "keypoint_fine_anyup_weights", "keypoint_fine_anyup_frozen",
+                  "keypoint_fine_anyup_window"}
         assert fields <= set(_MC_NAMESPACE_FIELDS)
 
     def test_frozen_needs_anyup(self) -> None:
         with pytest.raises(ValueError, match="keypoint_fine_anyup_frozen needs keypoint_fine_anyup"):
             RFDETRKeypointPreviewConfig(pretrain_weights=None, keypoint_fine_stride=4, keypoint_fine_anyup_frozen=True)
+
+    def test_window_needs_anyup(self) -> None:
+        with pytest.raises(ValueError, match="keypoint_fine_anyup_window needs keypoint_fine_anyup"):
+            RFDETRKeypointPreviewConfig(pretrain_weights=None, keypoint_fine_stride=4, keypoint_fine_anyup_window=0.025)
+
+    @pytest.mark.parametrize("window", [0.0, -0.1, 1.5])
+    def test_window_out_of_range(self, window: float) -> None:
+        with pytest.raises(ValueError, match="keypoint_fine_anyup_window must be in"):
+            RFDETRKeypointPreviewConfig(
+                pretrain_weights=None,
+                keypoint_fine_stride=4,
+                keypoint_fine_anyup=True,
+                keypoint_fine_anyup_window=window,
+            )
 
     def test_needs_the_fine_map(self) -> None:
         with pytest.raises(ValueError, match="keypoint_fine_anyup needs keypoint_fine_stride"):
