@@ -282,7 +282,7 @@ class TestBuildTrainerCallbacks:
 
     def test_latest_model_checkpoint_absent_when_checkpoint_interval_one(self, tmp_path):
         """No separate latest checkpoint callback when interval already saves every epoch."""
-        trainer = build_trainer(_tc(tmp_path, use_ema=False, checkpoint_interval=1), _mc())
+        trainer = build_trainer(_tc(tmp_path, use_ema=False, checkpoint_interval=1, keep_epoch_checkpoints=True), _mc())
         resume_cbs = _find_resume_checkpoints(trainer)
         assert resume_cbs
         assert not any(cb._every_n_epochs == 1 and cb.save_top_k == 1 for cb in resume_cbs)
@@ -308,6 +308,12 @@ class TestBuildTrainerCallbacks:
         assert len(resume_cbs) == 1
         only_cb = resume_cbs[0]
         assert only_cb._every_n_epochs == 1
+        assert only_cb.save_top_k == 1
+
+    def test_keep_epoch_checkpoints_keeps_every_archive(self, tmp_path):
+        """keep_epoch_checkpoints=True restores the upstream archive that keeps every checkpoint_<epoch>.ckpt."""
+        trainer = build_trainer(_tc(tmp_path, use_ema=False, checkpoint_interval=1, keep_epoch_checkpoints=True), _mc())
+        (only_cb,) = _find_resume_checkpoints(trainer)
         assert only_cb.save_top_k == -1
 
     @pytest.mark.parametrize(

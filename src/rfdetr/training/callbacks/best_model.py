@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+import os
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -57,6 +58,32 @@ def _is_spawned_worker(trainer: Trainer) -> bool:
     if _MultiProcessingLauncher is None:
         return False
     return isinstance(getattr(trainer.strategy, "launcher", None), _MultiProcessingLauncher)
+
+
+def _link_latest(source: Path, link: Path) -> None:
+    """Point ``link`` at ``source`` with a hard link (a copy where hard links are unsupported), replaced atomically.
+
+    Args:
+        source: Existing file.
+        link: Path that should show the same content; an older file there is replaced, never written into.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     first, second, link = Path(tmp, "ep0"), Path(tmp, "ep1"), Path(tmp, "best")
+        ...     _ = first.write_text("0"); _ = second.write_text("1")
+        ...     _link_latest(first, link)
+        ...     _link_latest(second, link)
+        ...     link.read_text(), first.read_text(), link.stat().st_ino == second.stat().st_ino
+        ('1', '0', True)
+    """
+    tmp = link.with_name(link.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        os.link(source, tmp)
+    except OSError:
+        shutil.copy2(source, tmp)
+    os.replace(tmp, link)
 
 
 class BestModelCallback(ModelCheckpoint):
@@ -335,6 +362,9 @@ class BestModelCallback(ModelCheckpoint):
         ):
             ema_train_config = ema_train_config.model_copy(update={"class_names": dataset_class_names})
         ema_args_dict = ema_train_config.model_dump() if hasattr(ema_train_config, "model_dump") else ema_train_config
+        # COMET3D: write a temporary file, then rename. A rename gives ``dest`` a new file, so a hard link that still
+        # points at the old file (checkpoint_best_ema.pth) is never changed, and a crash never leaves half a file.
+        tmp = dest.with_name(dest.name + ".tmp")
         torch.save(
             self._build_checkpoint_payload(
                 ema_state_dict,
@@ -344,8 +374,9 @@ class BestModelCallback(ModelCheckpoint):
                 model_config_dict=self._serialize_model_config(pl_module, ema_state_dict),
                 share_ema_model_state=True,
             ),
-            dest,
+            tmp,
         )
+        os.replace(tmp, dest)
 
     @staticmethod
     def _serialize_model_config(
@@ -598,7 +629,11 @@ class BestModelCallback(ModelCheckpoint):
             self._best_ema = ema_val
             self._output_dir.mkdir(parents=True, exist_ok=True)
             ema_state_dict = self._get_ema_model_state_dict(trainer, pl_module)
-            self._write_ema_checkpoint(trainer, pl_module, ema_state_dict, self._output_dir / "checkpoint_best_ema.pth")
+            # COMET3D: every best EMA stays on disk as checkpoint_best_ema_ep<N>.pth; checkpoint_best_ema.pth is a
+            # hard link to the newest one, so readers of the fixed name keep working at no extra disk.
+            epoch_path = self._output_dir / f"checkpoint_best_ema_ep{trainer.current_epoch}.pth"
+            self._write_ema_checkpoint(trainer, pl_module, ema_state_dict, epoch_path)
+            _link_latest(epoch_path, self._output_dir / "checkpoint_best_ema.pth")
             logger.info(
                 "Best EMA metric improved to %.4f (epoch %d)",
                 ema_val,

@@ -1545,6 +1545,9 @@ class TrainConfig(BaseConfig):
     ema_decay: float = 0.993
     ema_tau: int = 100
     checkpoint_interval: int = Field(default=10, ge=1)
+    # COMET3D: False keeps only the newest checkpoint_<epoch>.ckpt (the resume file; Lightning deletes the previous
+    # one only after the new one is written). True keeps every archive, as upstream does.
+    keep_epoch_checkpoints: bool = False
     skip_best_epochs: int = Field(default=0, ge=0)
     smooth_alpha: float = 0.0
     warmup_epochs: float = 0.0
