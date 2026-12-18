@@ -223,6 +223,11 @@ def anyup_upsample(
     enc = enc.view(enc.shape[0], height, -1, enc.shape[-1]).permute(0, 3, 1, 2)
     q = F.adaptive_avg_pool2d(model.query_encoder(enc), output_size=output_size)
     k = F.adaptive_avg_pool2d(model.key_encoder(enc), output_size=tuple(key_features.shape[-2:]))
-    k = torch.cat([k, model.key_features_encoder(F.normalize(key_features, dim=1))], dim=1)
-    k = model.aggregation(k)
+    # AnyUp's feature unification builds a [B, 128 * C, h, w] tensor: with the 384 DINOv2 channels on the 106 x 106
+    # grid of 1272 px, batch 4 passes 2**31 elements and the convolution fails (cuDNN 32-bit indexing; job check
+    # 2026-12-18 at 1392 px). Its encoder normalizes with GroupNorm (per image), so one image at a time gives the
+    # same keys.
+    normalized = F.normalize(key_features, dim=1)
+    unified = torch.cat([model.key_features_encoder(one) for one in normalized.split(1)], dim=0)
+    k = model.aggregation(torch.cat([k, unified], dim=1))
     return model.cross_decode(q, k, values)

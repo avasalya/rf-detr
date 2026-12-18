@@ -109,6 +109,19 @@ class TestAnyUpUpsample:
             after = anyup_upsample(anyup, image, keys * 3.0 + 1.0, semantic, (12, 12))
         assert not torch.allclose(before, after)
 
+    def test_feature_unification_runs_one_image_at_a_time(self) -> None:
+        """The [B, 128 * C, h, w] tensor of the feature unification stays below 2**31 elements per call."""
+        anyup = _anyup()
+        image, _, keys = _maps()
+        batches: list[int] = []
+        hook = anyup.key_features_encoder[0].register_forward_hook(
+            lambda module, args, output: batches.append(args[0].shape[0])
+        )
+        with torch.no_grad():
+            anyup_upsample(anyup, image, keys, keys, (12, 12))
+        hook.remove()
+        assert batches == [1] * keys.shape[0]
+
     def test_values_on_another_grid_are_refused(self) -> None:
         anyup = _anyup()
         image, _, keys = _maps()
