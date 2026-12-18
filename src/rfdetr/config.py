@@ -887,6 +887,12 @@ class ModelConfig(BaseConfig):
     # so the start is the bilinear map the decoder was trained on (zero-initialised start as ControlNet's zero
     # convolutions, ICCV 2023, https://arxiv.org/abs/2302.05543). Needs keypoint_fine_anyup.
     keypoint_fine_anyup_gated: bool = False
+    # Where AnyUp's keys come from. "map": the keypoint map it upsamples (keys and values are that map). "encoder":
+    # the encoder's last map (DINOv2 block 12 for out_feature_indexes [3, 6, 9, 12]), the features AnyUp was trained
+    # on ("AnyUp", ICLR 2026, Sec. 5, https://arxiv.org/abs/2510.12764); the same attention weights upsample A, that
+    # encoder map, added through a zero-initialised 1x1 convolution (ControlNet's zero convolution,
+    # https://arxiv.org/abs/2302.05543), and B, the keypoint map, through the gate. Needs keypoint_fine_anyup_gated.
+    keypoint_fine_anyup_keys: Literal["map", "encoder"] = "map"
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -954,6 +960,8 @@ class ModelConfig(BaseConfig):
             raise ValueError("keypoint_fine_anyup_frozen needs keypoint_fine_anyup.")
         if self.keypoint_fine_anyup_gated and not self.keypoint_fine_anyup:
             raise ValueError("keypoint_fine_anyup_gated needs keypoint_fine_anyup.")
+        if self.keypoint_fine_anyup_keys == "encoder" and not self.keypoint_fine_anyup_gated:
+            raise ValueError('keypoint_fine_anyup_keys="encoder" needs keypoint_fine_anyup_gated.')
         if self.keypoint_fine_anyup_window is not None:
             if not self.keypoint_fine_anyup:
                 raise ValueError("keypoint_fine_anyup_window needs keypoint_fine_anyup.")
@@ -1488,6 +1496,11 @@ class TrainConfig(BaseConfig):
     # train_only_part_pieces: only those two train, everything else stays as loaded. None / False = off.
     lr_part_pieces: float | None = Field(default=None, gt=0)
     lr_part_token_blocks: float | None = Field(default=None, gt=0)
+    # LR of the keypoint fine map's AnyUp gate (ModelConfig.keypoint_fine_anyup_gated): 256 numbers that start at 0
+    # and must reach about 1 for AnyUp to count. AdamW moves a weight by about LR x (mean gradient / RMS gradient) per
+    # step; the comet2d_anyup_gated run measured that ratio at 0.15 for the gate (its Adam state at epoch 3), so the
+    # gate rose about 0.0035 per 2,665 steps at 5e-5. None = the gate trains at lr.
+    lr_anyup_gate: float | None = Field(default=None, gt=0)
     train_only_part_pieces: bool = False
     # New heads first (needs ModelConfig.keypoint_part_regions): only the part-region pieces train
     # (``rfdetr.training.param_groups.PART_REGION_PREFIXES``); the loaded model stays exactly as trained. A second run

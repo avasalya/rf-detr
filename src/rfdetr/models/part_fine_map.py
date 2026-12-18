@@ -23,7 +23,10 @@ and the part branch starts from what it read before.
 
 With ``anyup`` the semantic map is upsampled by AnyUp ("AnyUp: Universal Feature Upsampling", ICLR 2026,
 https://arxiv.org/abs/2510.12764) in place of bilinear interpolation: the paper's model, vendored unchanged in
-``rfdetr.models.anyup`` and called through its own ``forward(image, features, output_size)``.
+``rfdetr.models.anyup`` and called through its own ``forward(image, features, output_size)``. With
+``anyup_key_dim`` AnyUp's keys come from the encoder's last block instead (the features it was trained on), and one set
+of attention weights mixes two maps: those encoder features (added through a zero convolution) and the semantic map
+(gated into the bilinear resize).
 
 The frozen path does not use this module: its outputs are unchanged whatever is trained here. Every weight lives
 under a ``part_fine_*`` name, so it trains with the part branch and may be absent from a checkpoint.
@@ -64,6 +67,14 @@ class PartFineMap(nn.Module):
             and training sets how much of AnyUp each channel takes (the zero-initialised start of ControlNet's zero
             convolutions, "Adding Conditional Control to Text-to-Image Diffusion Models", ICCV 2023,
             https://arxiv.org/abs/2302.05543; as ``guide_gate`` here). Needs ``anyup``.
+        anyup_key_dim: Channels of the encoder map ``forward`` gets as ``keys`` (384 for DINOv2-S). AnyUp's keys are
+            built from that map, the features AnyUp was trained on ("AnyUp", Sec. 5: DINOv2 ViT-S), not from the
+            semantic map. The same attention weights upsample A, the encoder map, and B, the semantic map (one pass,
+            ``rfdetr.models.anyup_window.anyup_upsample``). B goes through the gate as with ``anyup_gated``; A is added
+            through ``anyup_zero_conv``, a 1x1 convolution anyup_key_dim -> dim whose weights and bias start at 0
+            (ControlNet's zero convolution, https://arxiv.org/abs/2302.05543). At the start the output is therefore
+            the bilinear resize. AnyUp's query chunks are recomputed in the backward pass (memory). Needs
+            ``anyup_gated``. None = keys and values are the semantic map.
     """
 
     def __init__(
@@ -76,6 +87,7 @@ class PartFineMap(nn.Module):
         anyup_frozen: bool = False,
         anyup_window: float | None = None,
         anyup_gated: bool = False,
+        anyup_key_dim: int | None = None,
     ) -> None:
         super().__init__()
         if stride not in PART_FINE_STRIDES:
@@ -88,6 +100,8 @@ class PartFineMap(nn.Module):
             raise ValueError("part fine map: anyup_window needs anyup=True")
         if anyup_gated and not anyup:
             raise ValueError("part fine map: anyup_gated needs anyup=True")
+        if anyup_key_dim is not None and not anyup_gated:
+            raise ValueError("part fine map: anyup_key_dim needs anyup_gated=True")
         self.dim = dim
         self.stride = stride
         # Image -> stride 4.
@@ -139,6 +153,14 @@ class PartFineMap(nn.Module):
             if anyup_frozen:
                 self.anyup.requires_grad_(False)
         self.anyup_gate: nn.Parameter | None = nn.Parameter(torch.zeros(dim)) if anyup_gated else None
+        self.anyup_key_dim = anyup_key_dim
+        self.anyup_zero_conv: nn.Conv2d | None = None
+        if anyup_key_dim is not None:
+            assert self.anyup is not None
+            self.anyup_zero_conv = nn.Conv2d(anyup_key_dim, dim, kernel_size=1, bias=True)
+            nn.init.zeros_(self.anyup_zero_conv.weight)
+            nn.init.zeros_(self.anyup_zero_conv.bias)
+            self.anyup.cross_decode.checkpoint_chunks = True
         self._export = False
 
     def export(self) -> None:
@@ -174,12 +196,14 @@ class PartFineMap(nn.Module):
             height, width = (height + 1) // 2, (width + 1) // 2
         return height, width
 
-    def forward(self, image: Tensor, semantic: Tensor) -> Tensor:
+    def forward(self, image: Tensor, semantic: Tensor, keys: Tensor | None = None) -> Tensor:
         """Build the fine map.
 
         Args:
             image: ``[B, 3, H, W]`` normalized input images (what the backbone gets).
             semantic: ``[B, dim, h, w]`` map the frozen decoder reads.
+            keys: ``[B, anyup_key_dim, h, w]`` encoder map AnyUp's keys come from; needed with ``anyup_key_dim``,
+                else not allowed.
 
         Returns:
             ``[B, dim, Hf, Wf]`` with ``(Hf, Wf) = output_size((H, W))``.
@@ -192,7 +216,19 @@ class PartFineMap(nn.Module):
             size = (int(detail.shape[-2]), int(detail.shape[-1]))
         else:
             size = (detail.shape[-2], detail.shape[-1])
-        if self.anyup is not None:
+        if (keys is None) != (self.anyup_key_dim is None):
+            raise ValueError("part fine map: keys are needed with anyup_key_dim and only with it")
+        if self.anyup_zero_conv is not None:
+            from rfdetr.models.anyup_window import anyup_upsample
+
+            assert keys is not None and self.anyup is not None and self.anyup_gate is not None
+            upsampled = anyup_upsample(self.anyup, image, keys, torch.cat([keys, semantic.to(keys.dtype)], 1), size)
+            encoder_up, semantic_up = upsampled.split([keys.shape[1], semantic.shape[1]], dim=1)
+            bilinear = F.interpolate(semantic, size=size, mode="bilinear", align_corners=False)
+            semantic_up = semantic_up.to(bilinear.dtype)
+            gate = self.anyup_gate.view(1, -1, 1, 1).to(bilinear.dtype)
+            resized = bilinear + gate * (semantic_up - bilinear) + self.anyup_zero_conv(encoder_up).to(bilinear.dtype)
+        elif self.anyup is not None:
             resized = self.anyup(image, semantic, output_size=size)
             if self.anyup_gate is not None:
                 bilinear = F.interpolate(semantic, size=size, mode="bilinear", align_corners=False)

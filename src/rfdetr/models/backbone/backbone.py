@@ -48,7 +48,15 @@ __all__ = ["Backbone"]
 
 
 class Backbone(BackboneBase):
-    """backbone."""
+    """backbone.
+
+    With ``keep_last_encoder_map`` set, every forward also keeps the encoder's last output map (``[B, C, h, w]``, the
+    last of ``out_feature_indexes``) for one read through ``pop_last_encoder_map``: the keypoint fine map builds
+    AnyUp's keys from it (``keypoint_fine_anyup_keys="encoder"``).
+    """
+
+    keep_last_encoder_map: bool = False
+    last_encoder_map: Tensor | None = None
 
     def __init__(
         self,
@@ -218,6 +226,13 @@ class Backbone(BackboneBase):
             logger.info("Merging and unloading LoRA weights")
             self.encoder = self.encoder.merge_and_unload()
 
+    def pop_last_encoder_map(self) -> Tensor:
+        """The encoder's last map of the latest forward, cleared so no later step reads it (or keeps it alive)."""
+        if self.last_encoder_map is None:
+            raise RuntimeError("backbone: no encoder map kept; set keep_last_encoder_map and run forward first")
+        last, self.last_encoder_map = self.last_encoder_map, None
+        return last
+
     @staticmethod
     def _level_mask(tensor_list: NestedTensor, feat: Tensor) -> Tensor:
         """Downsample the batch padding mask onto *feat*'s spatial grid.
@@ -243,6 +258,7 @@ class Backbone(BackboneBase):
         """"""
         # (H, W, B, C)
         raw_feats = self.encoder(tensor_list.tensors)
+        self.last_encoder_map = raw_feats[-1] if self.keep_last_encoder_map else None
         feats = self.projector(raw_feats)
         # x: [(B, C, H, W)]
         no_padding = tensor_list.no_padding
@@ -261,6 +277,7 @@ class Backbone(BackboneBase):
 
     def forward_export(self, tensors: Tensor) -> tuple[list[Tensor], list[Tensor], list[Tensor] | None]:
         raw_feats = self.encoder(tensors)
+        self.last_encoder_map = raw_feats[-1] if self.keep_last_encoder_map else None
         feats = self.projector(raw_feats)
         out_feats = []
         out_masks = []

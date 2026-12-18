@@ -293,6 +293,16 @@ def _build_param_dicts(args: Any, model_without_ddp: nn.Module) -> list[dict[str
             if id(group["params"]) in piece_ids:
                 group["lr"] = lr_part_pieces
 
+    lr_anyup_gate = getattr(args, "lr_anyup_gate", None)
+    if lr_anyup_gate is not None:
+        # Own LR for the keypoint fine map's AnyUp gate (it starts at 0 and has to travel to about 1).
+        gate = getattr(getattr(model_without_ddp.transformer, "kp_fine_map", None), "anyup_gate", None)
+        if gate is None:
+            raise ValueError("lr_anyup_gate is set, but the model has no AnyUp gate (keypoint_fine_anyup_gated)")
+        for group in other_param_dicts:
+            if group["params"] is gate:
+                group["lr"] = lr_anyup_gate
+
     if not getattr(args, "weight_decay_norm_bias", True):
         # No weight decay on the norms and biases outside the encoder (the encoder's groups already have none).
         no_decay = norm_and_bias_ids(model_without_ddp)

@@ -453,6 +453,11 @@ class LWDETR(nn.Module):
             if self.keypoint_part_branch_freeze:
                 self.freeze_all_but_part_branch()
 
+    def _fine_map_reads_encoder(self) -> bool:
+        """True when the keypoint fine map builds AnyUp's keys from the encoder's last map."""
+        kp_fine_map = getattr(self.transformer, "kp_fine_map", None)
+        return kp_fine_map is not None and getattr(kp_fine_map, "anyup_key_dim", None) is not None
+
     @staticmethod
     def is_part_branch_parameter(name: str) -> bool:
         """True for a parameter / state-dict key of the part branch (a path component starting with ``part_``)."""
@@ -1094,6 +1099,8 @@ class LWDETR(nn.Module):
         if self.keypoint_part_fine_stride or self.keypoint_fine_stride:
             transformer_kwargs["part_image"] = samples.tensors
             transformer_kwargs["part_image_mask"] = samples.mask
+        if self._fine_map_reads_encoder():
+            transformer_kwargs["kp_fine_keys"] = self.backbone[0].pop_last_encoder_map()
         part_scores: Tensor | None = None
         part_score_targets: Tensor | None = None
         if self.part_tokens is not None:
@@ -1506,6 +1513,7 @@ class LWDETR(nn.Module):
             cross_attn_srcs=cross_attn_srcs,
             part_image=tensors if self.keypoint_part_fine_stride or self.keypoint_fine_stride else None,
             kp_fine_extra=self.part_tokens(tensors)[0] if self.part_tokens is not None else None,
+            kp_fine_keys=self.backbone[0].pop_last_encoder_map() if self._fine_map_reads_encoder() else None,
         )
         if self.pose_stream_enabled:
             return self._forward_export_detrpose_v2(transformer_outputs)
@@ -1760,6 +1768,10 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         return backbone, None, None
 
     args.num_feature_levels = len(args.projector_scale)  # type: ignore[attr-defined]
+    if getattr(args, "keypoint_fine_anyup_keys", "map") == "encoder":
+        # AnyUp's keys from the encoder's last map: the backbone keeps it, the fine map gets its width.
+        backbone[0].keep_last_encoder_map = True
+        args.keypoint_fine_anyup_key_dim = int(backbone[0].encoder._out_feature_channels[-1])  # type: ignore[attr-defined]
     transformer = build_transformer(args)
 
     segmentation_head = (

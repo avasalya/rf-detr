@@ -81,6 +81,7 @@ _MC_NAMESPACE_FIELDS = {
     "keypoint_fine_anyup_frozen",
     "keypoint_fine_anyup_window",
     "keypoint_fine_anyup_gated",
+    "keypoint_fine_anyup_keys",
     "keypoint_part_branch_tune_blocks",
     "dual_projector",
     "dual_projector_kp_only",

@@ -33,8 +33,11 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor
 
+from torch.utils.checkpoint import checkpoint as checkpoint_fn
+
 from rfdetr.models.anyup.layers.attention.attention_masking import window2d
 from rfdetr.models.anyup.layers.attention.chunked_attention import CrossAttention, CrossAttentionBlock
+from rfdetr.models.anyup.utils.img import create_coordinate
 
 # Queries per chunk. Memory only: the output does not depend on it (each query's weights use its own scores).
 QUERY_CHUNK = 4096
@@ -74,8 +77,27 @@ def window_index(
     return index.reshape(len(windows), -1), valid.reshape(len(windows), -1)
 
 
+def _chunk_output(query: Tensor, key: Tensor, value: Tensor, index: Tensor, valid: Tensor) -> Tensor:
+    """One chunk of ``window_attention``: ``[B, heads, q, d]`` queries, ``[B, heads, K, d]`` keys -> ``[B, q, C]``."""
+    batch, heads = query.shape[:2]
+    scores = torch.matmul(query, key.transpose(-2, -1))
+    scores = scores.gather(-1, index.expand(batch, heads, -1, -1))
+    scores = scores.masked_fill(~valid, float("-inf"))
+    weights = scores.softmax(-1).mean(1)
+    dense = weights.new_zeros(batch, len(index), key.shape[2])
+    dense = dense.scatter_add(-1, index.expand(batch, -1, -1), weights)
+    return torch.matmul(dense.to(value.dtype), value)
+
+
 def window_attention(
-    attention: CrossAttention, query: Tensor, key: Tensor, value: Tensor, index: Tensor, valid: Tensor, chunk: int
+    attention: CrossAttention,
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    index: Tensor,
+    valid: Tensor,
+    chunk: int,
+    checkpoint: bool = False,
 ) -> Tensor:
     """``attention``'s output (the paper's ``CrossAttention`` with its window mask) from the window's scores only.
 
@@ -87,6 +109,10 @@ def window_attention(
         index: ``[Q, n]`` keys of each query's window (``window_index``).
         valid: ``[Q, n]`` slots that hold a key of the window.
         chunk: Queries per chunk.
+        checkpoint: Keep no chunk's scores for the backward pass; each chunk is computed again there
+            (``torch.utils.checkpoint``). Same output and gradients. With a large window (0.2 on 106 x 106 keys: about
+            1,850 keys per query, 101,124 queries at 1272 px) the kept weights of a batch of 4 would need about
+            18 GB per copy.
 
     Returns:
         ``[B, Q, C]``.
@@ -103,16 +129,14 @@ def window_attention(
     q = F.linear(query, weight_q, bias_q).view(batch, num_queries, heads, head_dim).transpose(1, 2)
     q = q * head_dim**-0.5
     k = F.linear(key, weight_k, bias_k).view(batch, num_keys, heads, head_dim).transpose(1, 2)
+    recompute = checkpoint and torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, value))
     outputs = []
     for start in range(0, num_queries, chunk):
-        chunk_index = index[start : start + chunk]
-        scores = torch.matmul(q[:, :, start : start + chunk], k.transpose(-2, -1))
-        scores = scores.gather(-1, chunk_index.expand(batch, heads, -1, -1))
-        scores = scores.masked_fill(~valid[start : start + chunk], float("-inf"))
-        weights = scores.softmax(-1).mean(1)
-        dense = weights.new_zeros(batch, len(chunk_index), num_keys)
-        dense = dense.scatter_add(-1, chunk_index.expand(batch, -1, -1), weights)
-        outputs.append(torch.matmul(dense.to(value.dtype), value))
+        args = (q[:, :, start : start + chunk], k, value, index[start : start + chunk], valid[start : start + chunk])
+        if recompute:
+            outputs.append(checkpoint_fn(_chunk_output, *args, use_reentrant=False))
+        else:
+            outputs.append(_chunk_output(*args))
     return torch.cat(outputs, 1)
 
 
@@ -120,8 +144,11 @@ class WindowCrossAttentionBlock(CrossAttentionBlock):
     """The paper's ``CrossAttentionBlock`` (same parameters and output) computed inside the windows only.
 
     Without a window (``window_ratio`` 0) or when the attention map is asked for (``store_attn``, ``vis_attn``) the
-    paper's dense code runs.
+    paper's dense code runs. ``checkpoint_chunks`` recomputes each query chunk in the backward pass
+    (``window_attention(checkpoint=True)``).
     """
+
+    checkpoint_chunks: bool = False
 
     def forward(  # type: ignore[override]
         self,
@@ -148,6 +175,7 @@ class WindowCrossAttentionBlock(CrossAttentionBlock):
             index,
             valid,
             q_chunk_size or QUERY_CHUNK,
+            checkpoint=self.checkpoint_chunks,
         )
         return out.view(batch, height, width, channels).permute(0, 3, 1, 2)
 
@@ -161,3 +189,40 @@ def use_window_attention(anyup: torch.nn.Module) -> None:
     block = WindowCrossAttentionBlock(mha.embed_dim, mha.num_heads, window_ratio=dense.window_ratio)
     block.load_state_dict(dense.state_dict())
     anyup.cross_decode = block.to(mha.in_proj_weight.device)
+
+
+def anyup_upsample(
+    anyup: torch.nn.Module, image: Tensor, key_features: Tensor, values: Tensor, output_size: tuple[int, int]
+) -> Tensor:
+    """AnyUp's forward with the attention computed from ``key_features`` and applied to ``values``.
+
+    The paper's ``AnyUp.forward`` uses one map for both: the keys combine the image with the map, and the output is
+    the attention-weighted mix of the same map. Here the keys come from ``key_features`` (the features AnyUp was
+    trained on, e.g. the encoder's last block) and the same weights mix ``values``, any map on ``key_features``'
+    grid (e.g. those features and a projector's map, concatenated). With ``values`` = ``key_features`` this is
+    ``anyup(image, key_features, output_size)``.
+
+    Args:
+        anyup: ``rfdetr.models.anyup.model.AnyUp``.
+        image: ``[B, 3, H, W]`` normalized images.
+        key_features: ``[B, C, h, w]`` features the keys are built from.
+        values: ``[B, C_v, h, w]`` maps the attention weights mix.
+        output_size: ``(H_out, W_out)``.
+
+    Returns:
+        ``[B, C_v, H_out, W_out]``.
+    """
+    if tuple(values.shape[-2:]) != tuple(key_features.shape[-2:]):
+        raise ValueError(f"anyup_upsample: values {tuple(values.shape)} and keys {tuple(key_features.shape)} differ")
+    model: Any = anyup
+    enc = model.image_encoder(image)
+    height = enc.shape[-2]
+    coords = create_coordinate(height, enc.shape[-1], device=enc.device, dtype=enc.dtype)
+    enc = enc.permute(0, 2, 3, 1).view(enc.shape[0], -1, enc.shape[1])
+    enc = model.rope(enc, coords)
+    enc = enc.view(enc.shape[0], height, -1, enc.shape[-1]).permute(0, 3, 1, 2)
+    q = F.adaptive_avg_pool2d(model.query_encoder(enc), output_size=output_size)
+    k = F.adaptive_avg_pool2d(model.key_encoder(enc), output_size=tuple(key_features.shape[-2:]))
+    k = torch.cat([k, model.key_features_encoder(F.normalize(key_features, dim=1))], dim=1)
+    k = model.aggregation(k)
+    return model.cross_decode(q, k, values)
