@@ -1433,8 +1433,11 @@ class TrainConfig(BaseConfig):
     # ``dinov3_distill_start_epoch``; that epoch the ``plateau_swa`` LR schedule restarts (best value and patience
     # cleared, LR factor back to 1). Starting weight ``dinov3_distill_weight``, then GAM moves it each epoch end so the
     # DINOv2 encoder's share of the gradient L1 norm stays in ``rho +- delta`` percent (RT-DETRv4 L model: weight 15,
-    # rho 2, delta 0.1). None = off.
+    # rho 2, delta 0.1). None = off. ``dinov3_distill_blocks``: the blocks distilled, a subset of
+    # ``out_feature_indexes`` (teacher maps after the same block numbers); None = all of them. RT-DETRv4 distills one
+    # feature, the deepest one before its fusion neck (AIFI output F5, Table 3).
     dinov3_distill_teacher: str | None = None
+    dinov3_distill_blocks: list[int] | None = None
     dinov3_distill_start_epoch: int = Field(default=0, ge=0)
     dinov3_distill_weight: float = Field(default=15.0, gt=0)
     dinov3_distill_gam: bool = True

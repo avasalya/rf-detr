@@ -591,11 +591,18 @@ class RFDETRModelModule(LightningModule):
         self._dinov3_capture: BlockMapCapture | None = None
         self._dinov3_gam: GradientAdaptiveWeight | None = None
         self._dinov3_grad_params: tuple[list[Tensor], list[Tensor]] | None = None
+        self._dinov3_map_positions: list[int] = []
         self.dinov3_distill_projectors: torch.nn.ModuleList | None = None
         if train_config.dinov3_distill_teacher is not None:
             if not self._use_manual_optimization:
                 raise ValueError("dinov3_distill_teacher is implemented for keypoint models (manual optimization) only")
-            blocks = list(model_config.out_feature_indexes)
+            model_blocks = list(model_config.out_feature_indexes)
+            blocks = list(train_config.dinov3_distill_blocks or model_blocks)
+            unknown = [b for b in blocks if b not in model_blocks]
+            if unknown:
+                raise ValueError(f"dinov3_distill_blocks {unknown} are not in out_feature_indexes {model_blocks}")
+            # Positions of the distilled blocks among the maps the encoder returns (one per out_feature_indexes).
+            self._dinov3_map_positions = [model_blocks.index(b) for b in blocks]
             teacher = build_dinov3_teacher(train_config.dinov3_distill_teacher, blocks)
             student_dim = int(cast(Any, self.model).backbone[0].encoder._out_feature_channels[0])
             teacher_dim = int(cast(Any, teacher).config.hidden_size)
@@ -1412,6 +1419,7 @@ class RFDETRModelModule(LightningModule):
         student_maps = self._dinov3_capture.take()
         if student_maps is None:
             raise RuntimeError("DINOv3 distillation: the model's encoder produced no maps in this step")
+        student_maps = [student_maps[i] for i in self._dinov3_map_positions]
         teacher = self._dinov3_teacher[0]
         if next(teacher.parameters()).device != samples.tensors.device:
             teacher.to(samples.tensors.device)

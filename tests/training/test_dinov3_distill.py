@@ -94,10 +94,10 @@ class StandInTeacher(nn.Module):
         [(1, 10, 2, 2), (1, 10, 2, 2), (1, 10, 2, 2), (1, 10, 2, 2)]
     """
 
-    def __init__(self) -> None:
+    def __init__(self, blocks: int = len(BLOCKS)) -> None:
         super().__init__()
         self.config = SimpleNamespace(hidden_size=TEACHER_DIM)
-        self.convs = nn.ModuleList(nn.Conv2d(3, TEACHER_DIM, 1) for _ in BLOCKS)
+        self.convs = nn.ModuleList(nn.Conv2d(3, TEACHER_DIM, 1) for _ in range(blocks))
         self.requires_grad_(False)
 
     def forward(self, x: torch.Tensor) -> SimpleNamespace:
@@ -119,9 +119,12 @@ def build_module(tmp_path, **train_overrides):
     overrides.update(train_overrides)
     tc = _base_train_config(tmp_path, **overrides)
     model = stand_in_model(mc.patch_size)
+    blocks = tc.dinov3_distill_blocks or BLOCKS
     with (
         patch("rfdetr.training.module_model.build_model_from_config", return_value=model),
-        patch("rfdetr.training.module_model.build_dinov3_teacher", return_value=StandInTeacher()) as build_teacher,
+        patch(
+            "rfdetr.training.module_model.build_dinov3_teacher", return_value=StandInTeacher(len(blocks))
+        ) as build_teacher,
         patch(
             "rfdetr.training.module_model.build_criterion_from_config",
             return_value=(_fake_criterion(), _fake_postprocess()),
@@ -130,7 +133,7 @@ def build_module(tmp_path, **train_overrides):
         from rfdetr.training.module_model import RFDETRModelModule
 
         module = RFDETRModelModule(mc, tc)
-    build_teacher.assert_called_once_with("stand-in", BLOCKS)
+    build_teacher.assert_called_once_with("stand-in", blocks)
     return module
 
 
@@ -323,6 +326,25 @@ class TestModuleWiring:
         assert module.model.backbone[0].encoder.convs[0].weight.grad is not None
         assert module.dinov3_distill_projectors[0].weight.grad is not None
         assert module._dinov3_capture.enabled is False
+
+    def test_last_block_only_has_one_projector(self, tmp_path) -> None:
+        module = build_module(tmp_path, dinov3_distill_blocks=[BLOCKS[-1]])
+        assert len(module.dinov3_distill_projectors) == 1
+
+    def test_last_block_only_trains_through_the_last_map(self, tmp_path) -> None:
+        module = build_module(tmp_path, dinov3_distill_blocks=[BLOCKS[-1]])
+        patch_size = module.model_config.patch_size
+        samples = NestedTensor(torch.rand(2, 3, 4 * patch_size, 4 * patch_size), None)
+        module._dinov3_capture.enabled = True
+        module.model.backbone[0].encoder(samples.tensors)
+        with patch.object(module, "log"):
+            module._dinov3_distill_loss(samples, 0, 2).backward()
+        convs = module.model.backbone[0].encoder.convs
+        assert convs[-1].weight.grad is not None and convs[0].weight.grad is None
+
+    def test_block_outside_out_feature_indexes_is_an_error(self, tmp_path) -> None:
+        with pytest.raises(ValueError, match="not in out_feature_indexes"):
+            build_module(tmp_path, dinov3_distill_blocks=[BLOCKS[-1] + 1])
 
     def test_loss_without_captured_maps_is_an_error(self, tmp_path) -> None:
         module = build_module(tmp_path)
