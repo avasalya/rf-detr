@@ -122,6 +122,26 @@ class TestAnyUpUpsample:
         hook.remove()
         assert batches == [1] * keys.shape[0]
 
+    @staticmethod
+    def _key_grads(checkpoint_keys: bool) -> list[torch.Tensor]:
+        """Output and the gradient of the key map, with or without recomputing the feature unification.
+
+        Examples:
+            >>> len(TestAnyUpUpsample._key_grads(False))
+            2
+        """
+        anyup = _anyup()
+        image, semantic, keys = _maps()
+        keys = keys.clone().requires_grad_(True)
+        out = anyup_upsample(anyup, image, keys, torch.cat([keys, semantic], 1), (12, 12), checkpoint_keys)
+        out.square().sum().backward()
+        assert keys.grad is not None
+        return [out.detach(), keys.grad]
+
+    def test_recomputed_keys_give_the_same_output_and_gradients(self) -> None:
+        for plain, recomputed in zip(self._key_grads(False), self._key_grads(True)):
+            torch.testing.assert_close(plain, recomputed, atol=1e-6, rtol=1e-5)
+
     def test_values_on_another_grid_are_refused(self) -> None:
         anyup = _anyup()
         image, _, keys = _maps()
@@ -175,6 +195,9 @@ class TestFineMapEncoderKeys:
         conv = _module().anyup_zero_conv
         assert conv is not None and conv.weight.shape == (HIDDEN, KEY_DIM, 1, 1)
         assert not conv.weight.any() and conv.bias is not None and not conv.bias.any()
+
+    def test_feature_unification_is_recomputed(self) -> None:
+        assert _module().anyup_checkpoint_keys
 
     def test_window_block_recomputes_chunks(self) -> None:
         anyup = _module().anyup

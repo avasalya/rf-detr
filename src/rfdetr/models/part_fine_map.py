@@ -161,6 +161,9 @@ class PartFineMap(nn.Module):
             nn.init.zeros_(self.anyup_zero_conv.weight)
             nn.init.zeros_(self.anyup_zero_conv.bias)
             self.anyup.cross_decode.checkpoint_chunks = True
+        # Recompute AnyUp's feature unification in the backward pass (anyup_upsample(checkpoint_keys=True)): same
+        # output and gradients, without keeping its [128, 384, h, w] softmax output per image.
+        self.anyup_checkpoint_keys = anyup_key_dim is not None
         self._export = False
 
     def export(self) -> None:
@@ -222,7 +225,8 @@ class PartFineMap(nn.Module):
             from rfdetr.models.anyup_window import anyup_upsample
 
             assert keys is not None and self.anyup is not None and self.anyup_gate is not None
-            upsampled = anyup_upsample(self.anyup, image, keys, torch.cat([keys, semantic.to(keys.dtype)], 1), size)
+            values = torch.cat([keys, semantic.to(keys.dtype)], 1)
+            upsampled = anyup_upsample(self.anyup, image, keys, values, size, self.anyup_checkpoint_keys)
             encoder_up, semantic_up = upsampled.split([keys.shape[1], semantic.shape[1]], dim=1)
             bilinear = F.interpolate(semantic, size=size, mode="bilinear", align_corners=False)
             semantic_up = semantic_up.to(bilinear.dtype)

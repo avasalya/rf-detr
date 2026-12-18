@@ -192,7 +192,12 @@ def use_window_attention(anyup: torch.nn.Module) -> None:
 
 
 def anyup_upsample(
-    anyup: torch.nn.Module, image: Tensor, key_features: Tensor, values: Tensor, output_size: tuple[int, int]
+    anyup: torch.nn.Module,
+    image: Tensor,
+    key_features: Tensor,
+    values: Tensor,
+    output_size: tuple[int, int],
+    checkpoint_keys: bool = False,
 ) -> Tensor:
     """AnyUp's forward with the attention computed from ``key_features`` and applied to ``values``.
 
@@ -208,6 +213,9 @@ def anyup_upsample(
         key_features: ``[B, C, h, w]`` features the keys are built from.
         values: ``[B, C_v, h, w]`` maps the attention weights mix.
         output_size: ``(H_out, W_out)``.
+        checkpoint_keys: Keep none of the feature unification's tensors for the backward pass; each image's is
+            computed again there (``torch.utils.checkpoint``). Same output and gradients. Its softmax output is
+            ``[128, C, h, w]`` per image: 661 M values (2.6 GB in float32) for 384 channels on 116 x 116 keys.
 
     Returns:
         ``[B, C_v, H_out, W_out]``.
@@ -228,6 +236,15 @@ def anyup_upsample(
     # 2026-12-18 at 1392 px). Its encoder normalizes with GroupNorm (per image), so one image at a time gives the
     # same keys.
     normalized = F.normalize(key_features, dim=1)
-    unified = torch.cat([model.key_features_encoder(one) for one in normalized.split(1)], dim=0)
+    recompute = checkpoint_keys and torch.is_grad_enabled() and normalized.requires_grad
+    unified = torch.cat(
+        [
+            checkpoint_fn(model.key_features_encoder, one, use_reentrant=False)
+            if recompute
+            else model.key_features_encoder(one)
+            for one in normalized.split(1)
+        ],
+        dim=0,
+    )
     k = model.aggregation(torch.cat([k, unified], dim=1))
     return model.cross_decode(q, k, values)
