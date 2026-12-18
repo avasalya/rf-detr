@@ -1422,6 +1422,24 @@ class TrainConfig(BaseConfig):
     keypoint_pareto_parts: dict[str, float] = Field(default_factory=dict)
     # Epoch -> square training/validation resolution from that epoch on (e.g. {10: 672}); empty = fixed resolution.
     resolution_schedule: dict[int, int] = Field(default_factory=dict)
+    # Start from ``pretrain_weights`` with the checkpoint's keypoint precision outputs as trained. False (default):
+    # they are reset to unit values, which suits a new dataset or keypoint schema. True: for a run that continues a
+    # trained model on the same data, so it starts as the checkpoint is.
+    keep_keypoint_precision: bool = False
+    # DINOv3 feature distillation (``rfdetr.training.dinov3_distill``): Hugging Face id (or local directory) of a frozen
+    # DINOv3 ViT whose block maps the model's DINOv2 blocks at ``out_feature_indexes`` learn through one linear
+    # projector each (negative cosine loss), after "RT-DETRv4: Painlessly Furthering Real-Time Object Detection with
+    # Vision Foundation Models" (https://arxiv.org/abs/2510.25257). The loss is on from epoch
+    # ``dinov3_distill_start_epoch``; that epoch the ``plateau_swa`` LR schedule restarts (best value and patience
+    # cleared, LR factor back to 1). Starting weight ``dinov3_distill_weight``, then GAM moves it each epoch end so the
+    # DINOv2 encoder's share of the gradient L1 norm stays in ``rho +- delta`` percent (RT-DETRv4 L model: weight 15,
+    # rho 2, delta 0.1). None = off.
+    dinov3_distill_teacher: str | None = None
+    dinov3_distill_start_epoch: int = Field(default=0, ge=0)
+    dinov3_distill_weight: float = Field(default=15.0, gt=0)
+    dinov3_distill_gam: bool = True
+    dinov3_distill_gam_rho: float = Field(default=2.0, gt=0, lt=100)
+    dinov3_distill_gam_delta: float = Field(default=0.1, ge=0)
     early_stopping: bool = False
     early_stopping_patience: int = 10
     early_stopping_min_delta: float = 0.001

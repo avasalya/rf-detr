@@ -45,7 +45,17 @@ from rfdetr.models.lwdetr import build_criterion_from_config, build_model_from_c
 from rfdetr.models.matcher import HungarianMatcher
 from rfdetr.models.weights import apply_lora, interpolate_position_embeddings, load_pretrain_weights
 from rfdetr.training.callbacks.coco_eval import _get_ema_inner_module
+from rfdetr.training.callbacks.lr_plateau import PlateauLRScaleCallback
 from rfdetr.training.cuda_graph_step import CudaGraphTrainingRunner
+from rfdetr.training.dinov3_distill import (
+    BlockMapCapture,
+    GradientAdaptiveWeight,
+    build_dinov3_teacher,
+    build_projectors,
+    cosine_distill_loss,
+    grad_l1,
+    teacher_input,
+)
 from rfdetr.training.fused_adamw_ema import LIBDEVICE_FUNCTIONS, UNSUPPORTED_ADAMW_OPTIONS, FusedAdamWEMA
 from rfdetr.training.param_groups import (
     _build_param_dicts,
@@ -53,7 +63,7 @@ from rfdetr.training.param_groups import (
     regroup_unmerged_optimizer_state,
     regroup_unmerged_scheduler_kwargs,
 )
-from rfdetr.training.plateau_swa import PlateauSWALambda, PlateauSWALR
+from rfdetr.training.plateau_swa import PlateauSWALambda, PlateauSWALR, find_plateau_swa
 from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
@@ -563,7 +573,9 @@ class RFDETRModelModule(LightningModule):
             # per-group query slicing, class-name extraction, partial-load warnings,
             # and writes any auto-aligned ``num_classes`` back onto ``model_config``.
             load_pretrain_weights(self.model, self.model_config)
-            if model_config.use_grouppose_keypoints:
+            if train_config.keep_keypoint_precision and model_config.use_grouppose_keypoints:
+                logger.info("Keypoint Gaussian precision outputs kept as loaded (keep_keypoint_precision=True).")
+            elif model_config.use_grouppose_keypoints:
                 # Older model shims may omit the keypoint reset hook; call it only when implemented.
                 reset_keypoint_gaussian_parameters = getattr(self.model, "reset_keypoint_gaussian_parameters", None)
                 if callable(reset_keypoint_gaussian_parameters):
@@ -571,6 +583,39 @@ class RFDETRModelModule(LightningModule):
                     logger.info(
                         "Reset keypoint Gaussian precision outputs to unit values after pretrained weight load."
                     )
+        # DINOv3 feature distillation (TrainConfig.dinov3_distill_teacher). The teacher sits in a tuple so it is no
+        # submodule: not saved, not averaged by the EMA, not seen by the optimizer. The projectors are a submodule of
+        # this Lightning module (trained, saved in the Lightning checkpoint) but not of ``self.model``, so the
+        # exported model files do not hold them.
+        self._dinov3_teacher: tuple[Any] | None = None
+        self._dinov3_capture: BlockMapCapture | None = None
+        self._dinov3_gam: GradientAdaptiveWeight | None = None
+        self._dinov3_grad_params: tuple[list[Tensor], list[Tensor]] | None = None
+        self.dinov3_distill_projectors: torch.nn.ModuleList | None = None
+        if train_config.dinov3_distill_teacher is not None:
+            if not self._use_manual_optimization:
+                raise ValueError("dinov3_distill_teacher is implemented for keypoint models (manual optimization) only")
+            blocks = list(model_config.out_feature_indexes)
+            teacher = build_dinov3_teacher(train_config.dinov3_distill_teacher, blocks)
+            student_dim = int(cast(Any, self.model).backbone[0].encoder._out_feature_channels[0])
+            teacher_dim = int(cast(Any, teacher).config.hidden_size)
+            self._dinov3_teacher = (teacher,)
+            self.dinov3_distill_projectors = build_projectors(student_dim, teacher_dim, len(blocks))
+            self._dinov3_capture = BlockMapCapture(self.model)
+            self._dinov3_gam = GradientAdaptiveWeight(
+                train_config.dinov3_distill_weight,
+                train_config.dinov3_distill_gam_rho,
+                train_config.dinov3_distill_gam_delta,
+                enabled=train_config.dinov3_distill_gam,
+            )
+            logger.info(
+                "DINOv3 distillation: teacher %s, blocks %s, %d -> %d projectors, from epoch %d, weight %s, GAM %s "
+                "(rho %s%%, delta %s%%)",
+                train_config.dinov3_distill_teacher, blocks, student_dim, teacher_dim,
+                train_config.dinov3_distill_start_epoch, train_config.dinov3_distill_weight,
+                train_config.dinov3_distill_gam, train_config.dinov3_distill_gam_rho,
+                train_config.dinov3_distill_gam_delta,
+            )
         if model_config.backbone_lora:
             apply_lora(self.model)
 
@@ -930,6 +975,35 @@ class RFDETRModelModule(LightningModule):
             except RuntimeError:
                 pass  # Not attached to Trainer (unit-test context); nothing to zero.
         self._accumulated_box_normalizer = None
+        start_epoch = self.train_config.dinov3_distill_start_epoch
+        if self._dinov3_teacher is not None and start_epoch > 0 and self.current_epoch == start_epoch:
+            self._restart_plateau_swa()
+
+    def _dinov3_distill_active(self) -> bool:
+        """Whether the DINOv3 distillation loss is on in the current epoch."""
+        return self._dinov3_teacher is not None and self.current_epoch >= self.train_config.dinov3_distill_start_epoch
+
+    def _restart_plateau_swa(self) -> None:
+        """Start the ``plateau_swa`` schedule afresh when the distillation starts.
+
+        The plateau callback forgets its best value and patience, and the LR factor returns to 1 with no cut counted
+        (unless SWA has already started, which then continues).
+        """
+        for callback in self.trainer.callbacks:
+            if isinstance(callback, PlateauLRScaleCallback):
+                callback.best = -math.inf
+                callback.wait = 0
+        plateau_swa = find_plateau_swa(self.trainer)
+        if plateau_swa is not None:
+            scheduler, swa_lambda = plateau_swa
+            if not swa_lambda.in_swa(int(scheduler.last_epoch)):
+                swa_lambda.factor = 1.0
+                swa_lambda.cuts = 0
+                scheduler.refresh()
+        logger.info(
+            "DINOv3 distillation starts at epoch %d: plateau_swa restarted (best and patience cleared, LR factor 1)",
+            self.current_epoch,
+        )
 
     def training_step(self, batch: tuple[Any, Any], batch_idx: int) -> Tensor | dict[str, Any]:
         """Compute loss for one training step and log metrics.
@@ -956,6 +1030,10 @@ class RFDETRModelModule(LightningModule):
             # trees reuse the previous step's output memory instead of raising "accessing tensor
             # output of CUDAGraphs that has been overwritten by a subsequent run" on the next replay.
             torch.compiler.cudagraph_mark_step_begin()  # type: ignore[no-untyped-call]
+        distill_active = self._dinov3_distill_active()
+        if distill_active:
+            assert self._dinov3_capture is not None
+            self._dinov3_capture.enabled = True
         outputs = (
             self._cuda_graph_runner(samples, targets)
             if self._cuda_graph_runner is not None
@@ -964,6 +1042,13 @@ class RFDETRModelModule(LightningModule):
         logger.info("TRAIN_FORWARD_DONE: epoch=%s batch=%d", self.current_epoch, batch_idx + 1)
         if self._use_manual_optimization:
             loss_dict, raw_loss, normalizer = self._compute_train_losses(outputs, targets)
+            if distill_active:
+                # The training loss is (sum of numerators) / (sum of box counts) over the accumulation window; the
+                # feature loss is a mean already, so it enters as loss x this batch's box count and comes out of
+                # that division as the box-count-weighted mean of the window's feature losses, times the weight.
+                assert self._dinov3_gam is not None
+                distill_loss = self._dinov3_distill_loss(samples, batch_idx, batch_size)
+                raw_loss = raw_loss + self._dinov3_gam.weight * distill_loss * normalizer.detach()
             loss_for_backward = self._scale_loss_for_accumulation(raw_loss, normalizer)
         else:
             loss_dict = self.criterion(outputs, targets)
@@ -1310,6 +1395,64 @@ class RFDETRModelModule(LightningModule):
             return
         scheduler.step()
 
+    def _dinov3_distill_loss(self, samples: Any, batch_idx: int, batch_size: int) -> Tensor:
+        """DINOv3 feature loss of this step (``TrainConfig.dinov3_distill_teacher``), logged.
+
+        Args:
+            samples: The model's batch of this step, after the multi-scale resize.
+            batch_idx: Batch index within the epoch.
+            batch_size: Number of images in the batch.
+
+        Returns:
+            The unweighted loss (with gradient to the model's DINOv2 blocks and the projectors).
+        """
+        assert self._dinov3_teacher is not None and self._dinov3_capture is not None
+        assert self.dinov3_distill_projectors is not None
+        self._dinov3_capture.enabled = False
+        student_maps = self._dinov3_capture.take()
+        if student_maps is None:
+            raise RuntimeError("DINOv3 distillation: the model's encoder produced no maps in this step")
+        teacher = self._dinov3_teacher[0]
+        if next(teacher.parameters()).device != samples.tensors.device:
+            teacher.to(samples.tensors.device)
+        images = teacher_input(samples.tensors, self.model_config.patch_size)
+        with torch.no_grad():
+            teacher_maps = list(teacher(images).feature_maps)
+        loss = cosine_distill_loss(student_maps, teacher_maps, self.dinov3_distill_projectors)
+        if batch_idx % 100 == 0:
+            logger.info(
+                "TRAIN_DINOV3_DISTILL: epoch=%s batch=%d loss=%.6f weight=%.6f teacher=%s model=%s",
+                self.current_epoch, batch_idx + 1, float(loss.detach().cpu()), cast(Any, self._dinov3_gam).weight,
+                tuple(images.shape[-2:]), tuple(samples.tensors.shape[-2:]),
+            )
+        self.log(
+            "train/dinov3_distill_loss",
+            loss.detach(),
+            on_step=bool(self.train_config.train_log_on_step),
+            on_epoch=True,
+            sync_dist=bool(self.train_config.train_log_sync_dist),
+            batch_size=batch_size,
+        )
+        return loss
+
+    def _record_dinov3_grad_share(self) -> None:
+        """GAM: record this optimizer step's share of the gradient L1 norm on the model's DINOv2 encoder.
+
+        Total: every parameter of the model and the projectors (RT-DETRv4 sums over all model parameters, its
+        projector included); target: the DINOv2 encoder, the module whose maps are distilled. Recorded in both
+        stages, so the epochs without the teacher log the share of the detection loss alone.
+        """
+        assert self._dinov3_gam is not None
+        if self._dinov3_grad_params is None:
+            encoder_ids = {id(p) for p in cast(Any, self.model).backbone[0].encoder.parameters()}
+            everything = list(self.model.parameters())
+            if self.dinov3_distill_projectors is not None:
+                everything += list(self.dinov3_distill_projectors.parameters())
+            target = [p for p in everything if id(p) in encoder_ids]
+            self._dinov3_grad_params = (target, everything)
+        target, everything = self._dinov3_grad_params
+        self._dinov3_gam.record(grad_l1(target), grad_l1(everything))
+
     def on_before_optimizer_step(self, optimizer: torch.optim.Optimizer) -> None:
         """Log rates and, under manual optimization, clip gradients before each optimizer step.
 
@@ -1332,13 +1475,18 @@ class RFDETRModelModule(LightningModule):
         self._log_learning_rates(optimizer)
         if not self.automatic_optimization:
             self._clip_manual_optimization_gradients(optimizer)
+        if self._dinov3_gam is not None:
+            self._record_dinov3_grad_share()
 
     def on_train_epoch_end(self) -> None:
         """Step epoch-interval (non-plateau) schedulers on the manual-optimization path.
 
         The automatic-optimization path leaves scheduler stepping entirely to Lightning; only the manual keypoint loop
-        steps schedulers itself.
+        steps schedulers itself. With DINOv3 distillation, GAM closes the epoch first (weight update in the
+        distillation epochs; the gradient share is logged in every epoch).
         """
+        if self._dinov3_gam is not None:
+            self._end_dinov3_gam_epoch()
         if self.automatic_optimization or self._lr_scheduler_interval != "epoch":
             return
         scheduler = self._current_lr_scheduler()
@@ -1693,6 +1841,10 @@ class RFDETRModelModule(LightningModule):
         # name-prefix mismatches that put the same tensor in multiple groups.
         model_for_params = getattr(self.model, "_orig_mod", self.model)
         param_dicts = get_param_dict(ns, model_for_params)
+        if self.dinov3_distill_projectors is not None:
+            # The DINOv3 projectors take the base LR, as RT-DETRv4's projector (part of its encoder, outside the
+            # backbone groups) does.
+            param_dicts.append({"params": list(self.dinov3_distill_projectors.parameters()), "lr": tc.lr})
 
         optimizer_cfg = tc.optimizer
         optimizer: torch.optim.Optimizer
@@ -1965,6 +2117,30 @@ class RFDETRModelModule(LightningModule):
         orig_sizes = torch.stack([t["orig_size"] for t in targets])
         return self.postprocess(outputs, orig_sizes)
 
+    def _end_dinov3_gam_epoch(self) -> None:
+        """Close the GAM epoch: log the mean gradient share and, in a distillation epoch, update the weight.
+
+        Every rank sees the same reduced gradients, so every rank computes the same weight; rank 0's value is
+        broadcast all the same so the ranks can never drift apart.
+        """
+        assert self._dinov3_gam is not None
+        update = self._dinov3_distill_active()
+        share, before, reason = self._dinov3_gam.end_epoch(update=update)
+        strategy = getattr(self.trainer, "strategy", None)
+        if strategy is not None and getattr(self.trainer, "world_size", 1) > 1:
+            self._dinov3_gam.weight = float(strategy.broadcast(self._dinov3_gam.weight, src=0))
+        logger.info(
+            "Epoch %d: DINOv2 encoder gradient share %.4f%% | DINOv3 distillation weight %.6f -> %.6f (%s)",
+            self.current_epoch, share, before, self._dinov3_gam.weight, reason,
+        )
+        self.log("train/dinov3_encoder_grad_share", share, on_step=False, on_epoch=True, sync_dist=False)
+        self.log("train/dinov3_distill_weight", self._dinov3_gam.weight, on_step=False, on_epoch=True, sync_dist=False)
+
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        """Store the DINOv3 distillation weight (GAM) so a resumed run continues with it."""
+        if self._dinov3_gam is not None:
+            checkpoint["dinov3_distill"] = self._dinov3_gam.state_dict()
+
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         """Auto-detect legacy formats and reconcile PE shapes at checkpoint load time.
 
@@ -2008,6 +2184,9 @@ class RFDETRModelModule(LightningModule):
         Args:
             checkpoint: Checkpoint dict passed in by PTL (mutated in-place).
         """
+        if self._dinov3_gam is not None and "dinov3_distill" in checkpoint:
+            self._dinov3_gam.load_state_dict(checkpoint["dinov3_distill"])
+            logger.info("DINOv3 distillation weight restored: %.6f", self._dinov3_gam.weight)
         # Raw legacy .pth: no "state_dict" key — build it from "model".
         if "model" in checkpoint and "state_dict" not in checkpoint:
             checkpoint["state_dict"] = {"model." + k: v for k, v in checkpoint["model"].items()}
