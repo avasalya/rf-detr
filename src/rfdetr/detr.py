@@ -1212,7 +1212,8 @@ class RFDETR:
             _light_checkpoint_names = frozenset(
                 {"checkpoint_best_regular.pth", "checkpoint_best_ema.pth", "checkpoint_best_total.pth", "last_ema.pth"}
             )
-            if Path(config.resume).name in _light_checkpoint_names:
+            _resume_name = Path(config.resume).name
+            if _resume_name in _light_checkpoint_names or _resume_name.startswith("checkpoint_best_ema_ep"):
                 from rfdetr.utilities.io import _safe_torch_load
 
                 # checkpoint.get("callbacks") is None-checked by PTL's own

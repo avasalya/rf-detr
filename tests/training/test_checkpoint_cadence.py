@@ -58,6 +58,7 @@ def _fit(
     eval_interval: int,
     checkpoint_interval: int,
     improve_validation: bool = False,
+    keep_epoch_checkpoints: bool = True,
 ) -> tuple[Path, list[int | None]]:
     """Fit ``epochs`` epochs of two batches each and return the output dir plus the recorded ``last.ckpt`` epochs.
 
@@ -81,6 +82,7 @@ def _fit(
         num_workers=0,
         eval_interval=eval_interval,
         checkpoint_interval=checkpoint_interval,
+        keep_epoch_checkpoints=keep_epoch_checkpoints,
         use_ema=False,
         tensorboard=False,
         run_test=False,
@@ -151,6 +153,12 @@ class TestCheckpointCadenceWithEvalInterval:
         assert best_states
         assert state["epoch"] == 1
         torch.testing.assert_close(best_states[0]["best_model_score"], torch.tensor(1.0), rtol=1e-4, atol=1e-6)
+
+    def test_only_newest_archive_kept_by_default(self, tmp_path):
+        """keep_epoch_checkpoints=False leaves one checkpoint_<epoch>.ckpt: the newest, the resume file."""
+        out, _ = _fit(tmp_path, epochs=3, eval_interval=1, checkpoint_interval=1, keep_epoch_checkpoints=False)
+
+        assert sorted(p.name for p in out.glob("checkpoint_*.ckpt")) == ["checkpoint_2.ckpt"]
 
     @pytest.mark.parametrize("eval_interval", [1, 2])
     def test_final_epoch_is_saved(self, tmp_path, eval_interval):

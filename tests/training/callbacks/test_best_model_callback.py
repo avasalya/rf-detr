@@ -3057,3 +3057,73 @@ class TestFP8BestEMAWeightReload:
             callback.on_fit_end(trainer, module)
             trainer.test.assert_called_once_with(module, datamodule=trainer.datamodule, verbose=False)
             torch.testing.assert_close(module.model[0].weight, torch.full((1, 1), 3.0), rtol=1e-4, atol=1e-6)
+
+
+class TestBestEmaEpochFiles:
+    """Every best EMA stays as checkpoint_best_ema_ep<N>.pth; checkpoint_best_ema.pth links to the newest."""
+
+    @staticmethod
+    def _run(tmp_path: Path, ema_by_epoch: list[float]) -> BestModelCallback:
+        """Run one validation end per epoch with the given EMA scores.
+
+        Examples:
+            >>> import tempfile
+            >>> with tempfile.TemporaryDirectory() as d:
+            ...     _ = TestBestEmaEpochFiles._run(Path(d), [0.5])
+            ...     sorted(p.name for p in Path(d).iterdir())
+            ['checkpoint_best_ema.pth', 'checkpoint_best_ema_ep0.pth']
+        """
+        cb = BestModelCallback(output_dir=str(tmp_path), monitor_ema="val/ema_mAP_50_95", evaluates_base_model=False)
+        pl_module = _make_pl_module()
+        for epoch, score in enumerate(ema_by_epoch):
+            cb.on_validation_end(_make_trainer({"val/ema_mAP_50_95": score}, current_epoch=epoch), pl_module)
+        return cb
+
+    def test_each_improvement_keeps_its_own_file(self, tmp_path: Path) -> None:
+        """Improving epochs 0 and 2 leave two epoch files; the non-improving epoch 1 writes none."""
+        self._run(tmp_path, [0.5, 0.4, 0.6])
+
+        assert sorted(p.name for p in tmp_path.glob("checkpoint_best_ema_ep*.pth")) == [
+            "checkpoint_best_ema_ep0.pth",
+            "checkpoint_best_ema_ep2.pth",
+        ]
+
+    def test_fixed_name_is_a_link_to_the_newest(self, tmp_path: Path) -> None:
+        """checkpoint_best_ema.pth shares the newest epoch file's data (a hard link, no extra disk)."""
+        self._run(tmp_path, [0.5, 0.6])
+
+        assert (tmp_path / "checkpoint_best_ema.pth").stat().st_ino == (
+            tmp_path / "checkpoint_best_ema_ep1.pth"
+        ).stat().st_ino
+
+    def test_older_epoch_file_is_not_changed(self, tmp_path: Path) -> None:
+        """Moving the link to a new best leaves the older epoch file with its own epoch."""
+        self._run(tmp_path, [0.5, 0.6])
+
+        older = torch.load(tmp_path / "checkpoint_best_ema_ep0.pth", map_location="cpu", weights_only=False)
+        newest = torch.load(tmp_path / "checkpoint_best_ema.pth", map_location="cpu", weights_only=False)
+        assert (older["epoch"], newest["epoch"]) == (0, 1)
+
+    def test_no_temporary_files_left(self, tmp_path: Path) -> None:
+        """Writes go through a temporary name that is renamed away."""
+        self._run(tmp_path, [0.5, 0.6])
+
+        assert not list(tmp_path.glob("*.tmp"))
+
+    def test_fit_end_leaves_epoch_files_intact(self, tmp_path: Path) -> None:
+        """last_ema.pth at fit end is a new file and never changes the best EMA files."""
+        cb = self._run(tmp_path, [0.5, 0.6])
+        cb._run_test = False
+
+        cb.on_fit_end(_make_trainer({"val/ema_mAP_50_95": 0.6}, current_epoch=3), _make_pl_module())
+
+        newest = torch.load(tmp_path / "checkpoint_best_ema_ep1.pth", map_location="cpu", weights_only=False)
+        assert newest["epoch"] == 1
+
+    def test_copy_when_hard_links_are_unsupported(self, tmp_path: Path) -> None:
+        """A file system without hard links still gets checkpoint_best_ema.pth, as a copy of the newest file."""
+        with patch("rfdetr.training.callbacks.best_model.os.link", side_effect=OSError("no hard links")):
+            self._run(tmp_path, [0.5, 0.6])
+
+        newest = torch.load(tmp_path / "checkpoint_best_ema.pth", map_location="cpu", weights_only=False)
+        assert newest["epoch"] == 1

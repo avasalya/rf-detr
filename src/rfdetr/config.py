@@ -864,6 +864,35 @@ class ModelConfig(BaseConfig):
     # image convolutions, in place of bilinear interpolation alone ("Fast End-to-End Trainable Guided Filter",
     # https://arxiv.org/abs/1803.05619). Starts as the plain fine map. Needs keypoint_fine_stride.
     keypoint_fine_guided: bool = False
+    # Keypoint fine map: upsample the map the keypoint tokens read with AnyUp ("AnyUp: Universal Feature
+    # Upsampling", ICLR 2026, https://arxiv.org/abs/2510.12764) in place of bilinear interpolation: the paper's
+    # model, vendored unchanged (rfdetr.models.anyup), plain windowed attention. Its inputs are the normalized
+    # input image (guidance) and the keypoint map (features); its output has the keypoint map's channels. Needs
+    # keypoint_fine_stride; not with keypoint_fine_guided.
+    keypoint_fine_anyup: bool = False
+    # AnyUp weights (URL or file) loaded when the start checkpoint has none. Default: the paper's release
+    # (anyup_paper.pth, trained on DINOv2 ViT-S/14 features), downloaded once into torch hub's cache as the paper's
+    # hubconf.anyup does. None = AnyUp's own initialisation. Read only with keypoint_fine_anyup.
+    keypoint_fine_anyup_weights: str | None = (
+        "https://github.com/wimmerth/anyup/releases/download/checkpoint/anyup_paper.pth"
+    )
+    # AnyUp's weights do not train; the gradient still passes through it. The paper's downstream evaluation trains
+    # only a probe on AnyUp's output (Sec. 5.1). Needs keypoint_fine_anyup.
+    keypoint_fine_anyup_frozen: bool = False
+    # AnyUp's attention window, as a fraction of the image per side (its window_ratio). None = the paper's 0.1. The
+    # paper trains with 16 x 16 keys (224 px images, patch 14: AnyUp config/base.yaml), where 0.1 gives each output
+    # about 14 keys; on a 56 x 56 keypoint map 0.1 gives 136 and 0.025 gives 13. Needs keypoint_fine_anyup.
+    keypoint_fine_anyup_window: float | None = None
+    # Gate AnyUp into the bilinear resize: bilinear + gate * (AnyUp - bilinear), one gate per channel starting at 0,
+    # so the start is the bilinear map the decoder was trained on (zero-initialised start as ControlNet's zero
+    # convolutions, ICCV 2023, https://arxiv.org/abs/2302.05543). Needs keypoint_fine_anyup.
+    keypoint_fine_anyup_gated: bool = False
+    # Where AnyUp's keys come from. "map": the keypoint map it upsamples (keys and values are that map). "encoder":
+    # the encoder's last map (DINOv2 block 12 for out_feature_indexes [3, 6, 9, 12]), the features AnyUp was trained
+    # on ("AnyUp", ICLR 2026, Sec. 5, https://arxiv.org/abs/2510.12764); the same attention weights upsample A, that
+    # encoder map, added through a zero-initialised 1x1 convolution (ControlNet's zero convolution,
+    # https://arxiv.org/abs/2302.05543), and B, the keypoint map, through the gate. Needs keypoint_fine_anyup_gated.
+    keypoint_fine_anyup_keys: Literal["map", "encoder"] = "map"
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -923,6 +952,22 @@ class ModelConfig(BaseConfig):
                 raise ValueError("keypoint_part_token_regions must be part regions (keypoint_part_regions).")
         if self.keypoint_fine_guided and not self.keypoint_fine_stride:
             raise ValueError("keypoint_fine_guided needs keypoint_fine_stride.")
+        if self.keypoint_fine_anyup and not self.keypoint_fine_stride:
+            raise ValueError("keypoint_fine_anyup needs keypoint_fine_stride.")
+        if self.keypoint_fine_anyup and self.keypoint_fine_guided:
+            raise ValueError("keypoint_fine_anyup and keypoint_fine_guided cannot both be set (two upsamplers).")
+        if self.keypoint_fine_anyup_frozen and not self.keypoint_fine_anyup:
+            raise ValueError("keypoint_fine_anyup_frozen needs keypoint_fine_anyup.")
+        if self.keypoint_fine_anyup_gated and not self.keypoint_fine_anyup:
+            raise ValueError("keypoint_fine_anyup_gated needs keypoint_fine_anyup.")
+        if self.keypoint_fine_anyup_keys == "encoder" and not self.keypoint_fine_anyup_gated:
+            raise ValueError('keypoint_fine_anyup_keys="encoder" needs keypoint_fine_anyup_gated.')
+        if self.keypoint_fine_anyup_window is not None:
+            if not self.keypoint_fine_anyup:
+                raise ValueError("keypoint_fine_anyup_window needs keypoint_fine_anyup.")
+            if not 0 < self.keypoint_fine_anyup_window <= 1:
+                window = self.keypoint_fine_anyup_window
+                raise ValueError(f"keypoint_fine_anyup_window must be in (0, 1], got {window}.")
         if self.keypoint_fine_stride and self.keypoint_part_branch and self.keypoint_part_branch_freeze:
             raise ValueError(
                 "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False (the keypoint "
@@ -1451,6 +1496,11 @@ class TrainConfig(BaseConfig):
     # train_only_part_pieces: only those two train, everything else stays as loaded. None / False = off.
     lr_part_pieces: float | None = Field(default=None, gt=0)
     lr_part_token_blocks: float | None = Field(default=None, gt=0)
+    # LR of the keypoint fine map's AnyUp gate (ModelConfig.keypoint_fine_anyup_gated): 256 numbers that start at 0
+    # and must reach about 1 for AnyUp to count. AdamW moves a weight by about LR x (mean gradient / RMS gradient) per
+    # step; the comet2d_anyup_gated run measured that ratio at 0.15 for the gate (its Adam state at epoch 3), so the
+    # gate rose about 0.0035 per 2,665 steps at 5e-5. None = the gate trains at lr.
+    lr_anyup_gate: float | None = Field(default=None, gt=0)
     train_only_part_pieces: bool = False
     # New heads first (needs ModelConfig.keypoint_part_regions): only the part-region pieces train
     # (``rfdetr.training.param_groups.PART_REGION_PREFIXES``); the loaded model stays exactly as trained. A second run
@@ -1508,6 +1558,9 @@ class TrainConfig(BaseConfig):
     ema_decay: float = 0.993
     ema_tau: int = 100
     checkpoint_interval: int = Field(default=10, ge=1)
+    # COMET3D: False keeps only the newest checkpoint_<epoch>.ckpt (the resume file; Lightning deletes the previous
+    # one only after the new one is written). True keeps every archive, as upstream does.
+    keep_epoch_checkpoints: bool = False
     skip_best_epochs: int = Field(default=0, ge=0)
     smooth_alpha: float = 0.0
     warmup_epochs: float = 0.0

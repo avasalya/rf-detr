@@ -313,7 +313,12 @@ class Transformer(nn.Module):
         keypoint_part_fine_stride: int = 0,
         keypoint_fine_stride: int = 0,
         keypoint_fine_guided: bool = False,
+        keypoint_fine_anyup: bool = False,
+        keypoint_fine_anyup_frozen: bool = False,
+        keypoint_fine_anyup_window: float | None = None,
+        keypoint_fine_anyup_gated: bool = False,
         keypoint_part_regions: Sequence[Sequence[int]] | None = None,
+        keypoint_fine_anyup_key_dim: int | None = None,
     ) -> None:
         super().__init__()
         self.encoder = None
@@ -536,7 +541,16 @@ class Transformer(nn.Module):
                 raise ValueError("keypoint_fine_stride needs lite_refpoint_refine=True")
             if num_feature_levels != 1:
                 raise ValueError("keypoint_fine_stride needs a single feature level (num_feature_levels=1)")
-            self.kp_fine_map = PartFineMap(d_model, int(keypoint_fine_stride), guided=bool(keypoint_fine_guided))
+            self.kp_fine_map = PartFineMap(
+                d_model,
+                int(keypoint_fine_stride),
+                guided=bool(keypoint_fine_guided),
+                anyup=bool(keypoint_fine_anyup),
+                anyup_frozen=bool(keypoint_fine_anyup_frozen),
+                anyup_window=keypoint_fine_anyup_window,
+                anyup_gated=bool(keypoint_fine_anyup_gated),
+                anyup_key_dim=keypoint_fine_anyup_key_dim,
+            )
 
         self._export = False
         self._cuda_graph_spatial_shapes: dict[tuple[torch.device, tuple[tuple[int, int], ...]], Tensor] | None = None
@@ -698,6 +712,7 @@ class Transformer(nn.Module):
         part_image_mask: Tensor | None,
         padded: bool,
         extra: Tensor | None = None,
+        keys: Tensor | None = None,
     ) -> PartMemory | None:
         """What is read in place of the projector's map with ``fine_map``; ``None`` without a fine map.
 
@@ -710,7 +725,7 @@ class Transformer(nn.Module):
         if part_image is None:
             raise ValueError("fine map: the transformer needs the input images (part_image)")
         semantic = cross_attn_srcs[0] if cross_attn_srcs is not None else srcs[0]
-        fine = fine_map(part_image, getattr(semantic, "tensors", semantic))
+        fine = fine_map(part_image, getattr(semantic, "tensors", semantic), keys)
         _, _, height, width = fine.shape
         if extra is not None:
             # Part tokens (LWDETR ``keypoint_part_tokens``): features of whole tiles from the top left corner, so at
@@ -978,6 +993,7 @@ class Transformer(nn.Module):
         part_image: Tensor | None = None,
         part_image_mask: Tensor | None = None,
         kp_fine_extra: Tensor | None = None,
+        kp_fine_keys: Tensor | None = None,
     ) -> tuple[Any, ...]:
         """Flatten the multi-scale features, run the two-stage query selection, then the decoder.
 
@@ -996,6 +1012,8 @@ class Transformer(nn.Module):
                 ``(bs, 3, H, W)``.
             part_image_mask: Fine map: the images' padding mask ``(bs, H, W)``; ``None`` when ``masks`` is.
             kp_fine_extra: Part tokens: ``(bs, C, h, w)`` features added to the keypoint fine map, or ``None``.
+            kp_fine_keys: Keypoint fine map with AnyUp keys from the encoder (``keypoint_fine_anyup_key_dim``): the
+                encoder's last map ``(bs, C_enc, h, w)``; ``None`` otherwise.
 
         Returns:
             ``(hs, references, memory_ts, boxes_ts)``, followed by ``(keypoint_hs, enc_kp_predictions,
@@ -1310,7 +1328,14 @@ class Transformer(nn.Module):
                 self.part_fine_map, srcs, cross_attn_srcs, part_image, part_image_mask, masks is not None
             )
             kp_memory = self._fine_memory(
-                self.kp_fine_map, srcs, cross_attn_srcs, part_image, part_image_mask, masks is not None, kp_fine_extra
+                self.kp_fine_map,
+                srcs,
+                cross_attn_srcs,
+                part_image,
+                part_image_mask,
+                masks is not None,
+                kp_fine_extra,
+                kp_fine_keys,
             )
             if kp_memory is not None and self.keypoint_part_branch:
                 # Keypoint fine map with a part branch: the branch (people and part units) reads the same map.
@@ -2882,6 +2907,11 @@ def build_transformer(args: BuilderArgs) -> Transformer:
         keypoint_part_fine_stride=getattr(args, "keypoint_part_fine_stride", 0),
         keypoint_fine_stride=getattr(args, "keypoint_fine_stride", 0),
         keypoint_fine_guided=getattr(args, "keypoint_fine_guided", False),
+        keypoint_fine_anyup=getattr(args, "keypoint_fine_anyup", False),
+        keypoint_fine_anyup_frozen=getattr(args, "keypoint_fine_anyup_frozen", False),
+        keypoint_fine_anyup_window=getattr(args, "keypoint_fine_anyup_window", None),
+        keypoint_fine_anyup_gated=getattr(args, "keypoint_fine_anyup_gated", False),
+        keypoint_fine_anyup_key_dim=getattr(args, "keypoint_fine_anyup_key_dim", None),
     )
 
 

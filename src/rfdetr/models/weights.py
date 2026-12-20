@@ -512,6 +512,31 @@ def interpolate_position_embeddings(
         )
 
 
+def load_anyup_start_weights(nn_model: torch.nn.Module, model_config: Any, missing_keys: list[str]) -> bool:
+    """Load the released AnyUp weights into the keypoint fine map when the checkpoint has no AnyUp weights.
+
+    AnyUp in the fine map (``keypoint_fine_anyup``): a checkpoint trained without it starts from
+    ``keypoint_fine_anyup_weights`` (the paper's ``anyup_paper.pth``); a checkpoint with AnyUp weights keeps its own.
+
+    Args:
+        nn_model: The model, after the checkpoint was loaded into it.
+        model_config: Its config (``keypoint_fine_anyup_weights``).
+        missing_keys: The keys the checkpoint did not have.
+
+    Returns:
+        Whether the AnyUp weights were loaded.
+    """
+    path = getattr(model_config, "keypoint_fine_anyup_weights", None)
+    kp_fine_map = getattr(getattr(nn_model, "transformer", None), "kp_fine_map", None)
+    if not path or kp_fine_map is None or getattr(kp_fine_map, "anyup", None) is None:
+        return False
+    if not any(key.startswith("transformer.kp_fine_map.anyup.") for key in missing_keys):
+        return False
+    kp_fine_map.load_anyup(str(path))
+    logger.info("load_pretrain_weights: AnyUp weights loaded from %s.", path)
+    return True
+
+
 def load_pretrain_weights(
     nn_model: LWDETR,
     model_config: ModelConfig,
@@ -909,6 +934,7 @@ def load_pretrain_weights(
             "state (%d tensors).",
             len(kp_fine_missing),
         )
+        load_anyup_start_weights(nn_model, mc, kp_fine_missing)
         incompatible = SimpleNamespace(
             missing_keys=[k for k in incompatible.missing_keys if k not in kp_fine_missing],
             unexpected_keys=list(incompatible.unexpected_keys),

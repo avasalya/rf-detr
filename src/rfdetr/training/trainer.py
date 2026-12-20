@@ -399,13 +399,13 @@ def _append_training_callbacks(
             )
         )
 
-    # Interval archive checkpoints — kept for the full run.
+    # Interval archive checkpoints — kept for the full run, or only the newest one (keep_epoch_checkpoints=False).
     callbacks.append(
         ModelCheckpoint(
             dirpath=tc.output_dir,
             filename="checkpoint_{epoch}",
             every_n_epochs=tc.checkpoint_interval,
-            save_top_k=-1,
+            save_top_k=-1 if tc.keep_epoch_checkpoints else 1,
             save_on_train_epoch_end=True,
             enable_version_counter=True,
             auto_insert_metric_name=False,

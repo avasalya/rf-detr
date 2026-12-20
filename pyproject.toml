@@ -403,6 +403,7 @@ rfdetr = ["py.typed", "models/backbone/dinov2_configs/*.json"]
 fix = true
 line-length = 120
 target-version = "py310"
+extend-exclude = ["src/rfdetr/models/anyup"]  # vendored unchanged (CC BY 4.0)
 
 [tool.ruff.lint]
 select = [
@@ -550,4 +551,6 @@ overrides = [
   # rich IS installed (full-venv mypy sees the assignment error) but flagged as unused by the
   # pre-commit hook (which runs mypy with --ignore-missing-imports so rich types are unresolved).
   { module = ["rfdetr.utilities.console"], warn_unused_ignores = false },
+  # AnyUp, vendored unchanged (CC BY 4.0, https://github.com/wimmerth/anyup): untyped upstream code.
+  { module = ["rfdetr.models.anyup", "rfdetr.models.anyup.*"], ignore_errors = true },
 ]
