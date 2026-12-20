@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from collections.abc import Callable
 from typing import cast
 
 import torch
@@ -67,6 +68,9 @@ class MSDeformAttn(nn.Module):
         self._reset_parameters()
 
         self._export = False
+        # Optional observer of (sampling_locations, attention_weights) in eager mode (COMET3D part tokens' decoder
+        # attention map); None = off.
+        self.sampling_hook: Callable[[Tensor, Tensor], None] | None = None
 
     def export(self) -> None:
         """Switch module to export mode for torch.export / TFLite compatibility.
@@ -245,6 +249,8 @@ class MSDeformAttn(nn.Module):
                     )
                 )
         attention_weights = F.softmax(attention_weights, -1)
+        if self.sampling_hook is not None and not self._export:
+            self.sampling_hook(sampling_locations, attention_weights)
 
         value = (
             value.transpose(1, 2).contiguous().view(batch_size, self.n_heads, self.d_model // self.n_heads, len_input)

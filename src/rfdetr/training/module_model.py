@@ -20,6 +20,7 @@ import sys
 import warnings
 from contextlib import nullcontext
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, cast
 
 import torch
@@ -43,7 +44,15 @@ from rfdetr.config import (
 from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.models.lwdetr import build_criterion_from_config, build_model_from_config
 from rfdetr.models.matcher import HungarianMatcher
-from rfdetr.models.weights import apply_lora, interpolate_position_embeddings, load_pretrain_weights
+from rfdetr.models.weights import (
+    apply_lora,
+    interpolate_position_embeddings,
+    load_part_region_init,
+    load_pretrain_weights,
+)
+from rfdetr.training.block_fisher import BlockFisher, restrict_loss_to_keypoints
+from rfdetr.training.backbone_align import backbone_align_loss, build_align_teacher, freeze_all_but_backbone
+from rfdetr.training.feature_distill import BackboneMapCapture, feature_distill_loss, split_batch, teacher_side
 from rfdetr.training.callbacks.coco_eval import _get_ema_inner_module
 from rfdetr.training.callbacks.lr_plateau import PlateauLRScaleCallback
 from rfdetr.training.cuda_graph_step import CudaGraphTrainingRunner
@@ -59,7 +68,10 @@ from rfdetr.training.dinov3_distill import (
 from rfdetr.training.fused_adamw_ema import LIBDEVICE_FUNCTIONS, UNSUPPORTED_ADAMW_OPTIONS, FusedAdamWEMA
 from rfdetr.training.param_groups import (
     _build_param_dicts,
+    freeze_all_but_part_pieces,
+    freeze_all_but_part_region_heads,
     get_param_dict,
+    part_token_blocks,
     regroup_unmerged_optimizer_state,
     regroup_unmerged_scheduler_kwargs,
 )
@@ -329,13 +341,23 @@ class FlatCosineLambda:
         >>> f = FlatCosineLambda(warmup_steps=10, total_steps=100, flat_ratio=0.5, min_factor=0.1)
         >>> f(5), f(40), round(f(100), 3)
         (0.5, 1.0, 0.1)
+
+    ``decay_end_ratio`` below 1 ends the cosine at that part of the run and holds ``min_factor`` after it, as DEIM's
+    ``flat_cosine_schedule`` does over its no-augmentation epochs:
+
+        >>> f = FlatCosineLambda(10, 100, flat_ratio=0.5, min_factor=0.1, decay_end_ratio=0.8)
+        >>> round(f(65), 3), round(f(80), 3), round(f(95), 3)
+        (0.55, 0.1, 0.1)
     """
 
-    def __init__(self, warmup_steps: int, total_steps: int, flat_ratio: float, min_factor: float) -> None:
+    def __init__(
+        self, warmup_steps: int, total_steps: int, flat_ratio: float, min_factor: float, decay_end_ratio: float = 1.0
+    ) -> None:
         self.warmup_steps = int(warmup_steps)
         self.total_steps = int(total_steps)
         self.flat_ratio = float(flat_ratio)
         self.min_factor = float(min_factor)
+        self.decay_end_ratio = float(decay_end_ratio)
         self.scale = 1.0
 
     def __call__(self, current_step: int) -> float:
@@ -346,7 +368,8 @@ class FlatCosineLambda:
             if current_step < flat_end:
                 base = 1.0
             else:
-                progress = min(1.0, float(current_step - flat_end) / float(max(1, self.total_steps - flat_end)))
+                decay_end = max(flat_end, int(self.total_steps * self.decay_end_ratio))
+                progress = min(1.0, float(current_step - flat_end) / float(max(1, decay_end - flat_end)))
                 base = self.min_factor + (1 - self.min_factor) * 0.5 * (1 + math.cos(math.pi * progress))
         return base * self.scale
 
@@ -464,6 +487,7 @@ def _build_managed_scheduler(
                 total_steps=total_steps,
                 flat_ratio=float(kwargs.get("flat_ratio", _MANAGED_SCHEDULER_DEFAULTS["flat_ratio"])),
                 min_factor=min_factor,
+                decay_end_ratio=float(kwargs.get("decay_end_ratio", _MANAGED_SCHEDULER_DEFAULTS["decay_end_ratio"])),
             ),
         )
 
@@ -525,6 +549,8 @@ class RFDETRModelModule(LightningModule):
         super().__init__()
         self.model_config = model_config
         self.train_config = train_config
+        # Set by NoAugTailCallback for the last epochs: no per-batch multi-scale resize (see on_train_batch_start).
+        self.no_aug_active = False
         # Manual optimization is enabled only for keypoint models so that the box-count
         # normalizer can be accumulated across grad-accum microbatches. Detection and
         # segmentation use Lightning's automatic optimization (PTL handles accumulation,
@@ -573,9 +599,17 @@ class RFDETRModelModule(LightningModule):
             # per-group query slicing, class-name extraction, partial-load warnings,
             # and writes any auto-aligned ``num_classes`` back onto ``model_config``.
             load_pretrain_weights(self.model, self.model_config)
+            # Part branch with the rest frozen: the loaded keypoint heads must stay exactly as trained, so no reset.
+            # With keypoint_part_branch_freeze=False the whole model trains and the heads are reset as usual.
+            part_branch = getattr(model_config, "keypoint_part_branch", None)
+            frozen_part_branch = (
+                isinstance(part_branch, list)
+                and bool(part_branch)
+                and bool(getattr(model_config, "keypoint_part_branch_freeze", True))
+            )
             if train_config.keep_keypoint_precision and model_config.use_grouppose_keypoints:
                 logger.info("Keypoint Gaussian precision outputs kept as loaded (keep_keypoint_precision=True).")
-            elif model_config.use_grouppose_keypoints:
+            elif model_config.use_grouppose_keypoints and not frozen_part_branch:
                 # Older model shims may omit the keypoint reset hook; call it only when implemented.
                 reset_keypoint_gaussian_parameters = getattr(self.model, "reset_keypoint_gaussian_parameters", None)
                 if callable(reset_keypoint_gaussian_parameters):
@@ -583,6 +617,84 @@ class RFDETRModelModule(LightningModule):
                     logger.info(
                         "Reset keypoint Gaussian precision outputs to unit values after pretrained weight load."
                     )
+            # Part-region start (TrainConfig.part_region_init_weights): after the main weights, never on a resume.
+            if train_config.part_region_init_weights is not None:
+                load_part_region_init(self.model, train_config.part_region_init_weights)
+        # Backbone alignment (TrainConfig.backbone_align_teacher): the encoder and the projectors learn the feature
+        # maps of a frozen teacher backbone; everything outside the backbone is frozen and training_step runs only
+        # the two backbones. The teacher sits in a tuple so it is no submodule: it is not saved in checkpoints, not
+        # averaged by the EMA, not switched to train mode and not seen by the optimizer.
+        self._align_teacher: tuple[Any] | None = None
+        align_teacher_path = getattr(train_config, "backbone_align_teacher", None)
+        if isinstance(align_teacher_path, str):
+            teacher = build_align_teacher(
+                _namespace_from_configs(model_config, train_config),
+                align_teacher_path,
+                dict(train_config.backbone_align_teacher_config),
+            )
+            trainable = freeze_all_but_backbone(self.model)
+            self._align_teacher = (teacher,)
+            logger.info(
+                "Backbone alignment: %d backbone tensors train against the teacher's maps; the rest is frozen",
+                trainable,
+            )
+        # Feature distillation (TrainConfig.distill_teacher): the normal training plus a feature loss against the
+        # backbone maps of a frozen teacher that reads each batch at a higher resolution. Tuple: no submodule, as above.
+        self._distill_teacher: tuple[Any] | None = None
+        self._distill_capture: BackboneMapCapture | None = None
+        self._distill_teacher_samples: Any = None
+        distill_teacher_path = getattr(train_config, "distill_teacher", None)
+        if isinstance(distill_teacher_path, str):
+            teacher_resolution = train_config.distill_teacher_resolution
+            if self._align_teacher is not None:
+                raise ValueError("distill_teacher and backbone_align_teacher cannot be combined")
+            if not self._use_manual_optimization:
+                raise ValueError("distill_teacher is implemented for keypoint models (manual optimization) only")
+            if teacher_resolution is None or teacher_resolution < model_config.resolution:
+                raise ValueError(
+                    f"distill_teacher needs distill_teacher_resolution >= the model resolution "
+                    f"({model_config.resolution}), got {teacher_resolution}"
+                )
+            teacher = build_align_teacher(
+                _namespace_from_configs(model_config, train_config), distill_teacher_path, {}
+            )
+            self._distill_teacher = (teacher,)
+            self._distill_capture = BackboneMapCapture(self.model)
+            logger.info(
+                "Feature distillation: teacher %s at %d px, model at %d px, weight %s",
+                distill_teacher_path, teacher_resolution, model_config.resolution, train_config.distill_weight,
+            )
+        # Block sensitivity probe (TrainConfig.block_fisher_batches): no optimizer step; the squared gradients of the
+        # loss are summed per trainable encoder block (rfdetr.training.block_fisher).
+        self._block_fisher: BlockFisher | None = None
+        if train_config.block_fisher_batches > 0:
+            if not self._use_manual_optimization or self._align_teacher is not None:
+                raise ValueError("block_fisher_batches is implemented for keypoint models' normal training step only")
+            self._block_fisher = BlockFisher(self.model)
+            logger.info(
+                "Block sensitivity probe: %d batches, blocks %s, no optimizer step",
+                train_config.block_fisher_batches, sorted(self._block_fisher.traces),
+            )
+        # S2HAND split (TrainConfig.train_only_part_pieces): only the part pieces and the part-token blocks train.
+        if train_config.train_only_part_pieces:
+            if train_config.part_region_heads_only or self._align_teacher is not None or self._block_fisher is not None:
+                raise ValueError(
+                    "train_only_part_pieces cannot be combined with part_region_heads_only, backbone_align_teacher "
+                    "or block_fisher_batches"
+                )
+            trainable = freeze_all_but_part_pieces(self.model)
+            logger.info(
+                "Part pieces only: %d tensors train (part pieces, part-token blocks %s); the rest is frozen",
+                trainable, part_token_blocks(self.model),
+            )
+        # New heads first (TrainConfig.part_region_heads_only): only the part-region pieces train.
+        if train_config.part_region_heads_only:
+            if self._align_teacher is not None or self._block_fisher is not None:
+                raise ValueError(
+                    "part_region_heads_only cannot be combined with backbone_align_teacher or block_fisher_batches"
+                )
+            trainable = freeze_all_but_part_region_heads(self.model)
+            logger.info("New heads first: %d part-region tensors train; the rest is frozen", trainable)
         # DINOv3 feature distillation (TrainConfig.dinov3_distill_teacher). The teacher sits in a tuple so it is no
         # submodule: not saved, not averaged by the EMA, not seen by the optimizer. The projectors are a submodule of
         # this Lightning module (trained, saved in the Lightning checkpoint) but not of ``self.model``, so the
@@ -629,6 +741,12 @@ class RFDETRModelModule(LightningModule):
         # Build criterion/postprocessors after potential num_classes alignment so
         # they are constructed with a config that matches the current model head.
         self.criterion, self.postprocess = build_criterion_from_config(self.model_config, self.train_config)
+        # Block sensitivity probe on some keypoints only (TrainConfig.block_fisher_keypoints).
+        if train_config.block_fisher_keypoints:
+            if self._block_fisher is None:
+                raise ValueError("block_fisher_keypoints needs block_fisher_batches > 0")
+            kept = restrict_loss_to_keypoints(self.criterion, train_config.block_fisher_keypoints)
+            logger.info("Block sensitivity probe: the loss is the keypoint loss of %d keypoints", kept)
 
         # torch.compile is opt-in: set model_config.compile=True to enable.
         # Only enabled on CUDA; MPS and CPU do not benefit from compilation.
@@ -943,13 +1061,25 @@ class RFDETRModelModule(LightningModule):
                     getattr(self.trainer, "num_training_batches", "?"), len(batch[1]))
         mc = self.model_config
 
-        if tc.multi_scale is MultiScale.PER_BATCH:
+        scale: int | None = None
+        if tc.multi_scale is MultiScale.PER_BATCH and not self.no_aug_active:
             samples, _ = batch
             scales = compute_multi_scale_scales(mc.resolution, tc.expanded_scales, mc.patch_size, mc.num_windows)
             step = self.trainer.global_step
             # Use a step-local generator so the scale choice is deterministic and DDP-consistent
             # without reseeding the process-global RNG on every batch.
             scale = random.Random(step).choice(scales)
+        if self._distill_teacher is not None:
+            # The batch was built at the teacher's resolution: the teacher keeps it at that scale, the model gets it
+            # resized down (to this step's multi-scale size when multi-scale is on).
+            samples, _ = batch
+            student_side = scale if scale is not None else mc.resolution
+            assert tc.distill_teacher_resolution is not None
+            block = mc.patch_size * mc.num_windows
+            self._distill_teacher_samples = split_batch(
+                samples, student_side, teacher_side(student_side, mc.resolution, tc.distill_teacher_resolution, block)
+            )
+        elif scale is not None:
             with torch.no_grad():
                 samples.tensors = F.interpolate(samples.tensors, size=scale, mode="bilinear", align_corners=False)
                 samples.mask = (
@@ -1032,6 +1162,8 @@ class RFDETRModelModule(LightningModule):
         logger.info("TRAIN_FORWARD_START: epoch=%s batch=%d samples=%s",
                     self.current_epoch, batch_idx + 1, tuple(samples.tensors.shape))
         batch_size = len(targets)
+        if self._align_teacher is not None:
+            return self._backbone_align_step(samples, batch_idx, batch_size)
         if self._inductor_cudagraphs:
             # Lightning holds the logged loss tensors past this step. Marking the step lets cudagraph
             # trees reuse the previous step's output memory instead of raising "accessing tensor
@@ -1056,6 +1188,12 @@ class RFDETRModelModule(LightningModule):
                 assert self._dinov3_gam is not None
                 distill_loss = self._dinov3_distill_loss(samples, batch_idx, batch_size)
                 raw_loss = raw_loss + self._dinov3_gam.weight * distill_loss * normalizer.detach()
+            if self._distill_teacher is not None:
+                # The training loss is (sum of numerators) / (sum of box counts) over the accumulation window; the
+                # feature loss is a mean already, so it enters as loss x this batch's box count and comes out of
+                # that division as the box-count-weighted mean of the window's feature losses, times the weight.
+                distill_loss = self._feature_distill_loss(samples, batch_idx, batch_size)
+                raw_loss = raw_loss + self.train_config.distill_weight * distill_loss * normalizer.detach()
             loss_for_backward = self._scale_loss_for_accumulation(raw_loss, normalizer)
         else:
             loss_dict = self.criterion(outputs, targets)
@@ -1102,7 +1240,8 @@ class RFDETRModelModule(LightningModule):
             # loss_for_backward is only None in the automatic-optimization branch above,
             # which is mutually exclusive with _use_manual_optimization.
             assert loss_for_backward is not None
-            should_step = self._should_step_optimizer(batch_idx)
+            # Block sensitivity probe: no optimizer step at all, every batch is scored on its own.
+            should_step = self._block_fisher is None and self._should_step_optimizer(batch_idx)
             # LightningOptimizer maps sync_grad=False to DDP's no_sync context. Intermediate
             # microbatches accumulate locally; the closing backward reduces the whole window.
             sync_context = (
@@ -1112,7 +1251,9 @@ class RFDETRModelModule(LightningModule):
             )
             with sync_context:
                 self.manual_backward(loss_for_backward)
-            if should_step:
+            if self._block_fisher is not None:
+                self._block_fisher_batch(optimizer)
+            elif should_step:
                 self._step_optimizer(optimizer)
         if self.train_config.compute_train_metrics:
             with torch.no_grad():
@@ -1128,7 +1269,8 @@ class RFDETRModelModule(LightningModule):
                 inference_outputs = {
                     k: v[:, :nq] if v.ndim >= 2 else v
                     for k, v in outputs.items()
-                    if k in ("pred_logits", "pred_boxes", "pred_masks", "pred_keypoints") and isinstance(v, Tensor)
+                    if k in ("pred_logits", "pred_boxes", "pred_masks", "pred_keypoints", "pred_keypoints_score")
+                    and isinstance(v, Tensor)
                 }
                 results = self.postprocess(inference_outputs, orig_sizes)
             return {
@@ -1137,6 +1279,107 @@ class RFDETRModelModule(LightningModule):
                 "targets": targets,
             }
         return loss.detach() if self._use_manual_optimization else loss
+
+    def _block_fisher_batch(self, optimizer: torch.optim.Optimizer | LightningOptimizer) -> None:
+        """Block sensitivity probe: score the gradients of the backward pass just done, then drop them.
+
+        The first ``TrainConfig.block_fisher_batches`` batches are scored; this rank's file is written with the last
+        of them. No optimizer step is taken, so every batch is scored at the start weights.
+        """
+        probe = self._block_fisher
+        assert probe is not None
+        wanted = self.train_config.block_fisher_batches
+        if probe.batches < wanted:
+            probe.add()
+            if probe.batches == wanted:
+                path = probe.write(Path(self.train_config.output_dir), self.global_rank)
+                logger.info("BLOCK_FISHER: %d batches scored, written to %s", wanted, path)
+        optimizer.zero_grad()
+        self._accumulated_box_normalizer = None
+
+    def _feature_distill_loss(self, samples: Any, batch_idx: int, batch_size: int) -> Tensor:
+        """Feature loss of this step against the frozen teacher (``TrainConfig.distill_teacher``), logged.
+
+        Args:
+            samples: The model's batch of this step (its device is the teacher's).
+            batch_idx: Batch index within the epoch.
+            batch_size: Number of images in the batch.
+
+        Returns:
+            The unweighted feature loss (with gradient to the model's backbone).
+        """
+        assert self._distill_teacher is not None and self._distill_capture is not None
+        teacher = self._distill_teacher[0]
+        teacher_samples = self._distill_teacher_samples
+        self._distill_teacher_samples = None
+        if teacher_samples is None:
+            raise RuntimeError("feature distillation: no teacher batch of this step (on_train_batch_start)")
+        if next(teacher.parameters()).device != samples.tensors.device:
+            teacher.to(samples.tensors.device)
+        loss = feature_distill_loss(self._distill_capture.take(), teacher, teacher_samples)
+        if batch_idx % 100 == 0:
+            logger.info("TRAIN_DISTILL: epoch=%s batch=%d feature_loss=%.6f teacher=%s model=%s",
+                        self.current_epoch, batch_idx + 1, float(loss.detach().cpu()),
+                        tuple(teacher_samples.tensors.shape[-2:]), tuple(samples.tensors.shape[-2:]))
+        self.log(
+            "train/distill_feature_loss",
+            loss.detach(),
+            on_step=bool(self.train_config.train_log_on_step),
+            on_epoch=True,
+            sync_dist=bool(self.train_config.train_log_sync_dist),
+            batch_size=batch_size,
+        )
+        return loss
+
+    def _backbone_align_step(self, samples: Any, batch_idx: int, batch_size: int) -> Tensor:
+        """One backbone-alignment step: L2 loss between the student's and the frozen teacher's backbone maps.
+
+        Replaces the detection step when ``TrainConfig.backbone_align_teacher`` is set (see
+        :mod:`rfdetr.training.backbone_align`): no decoder runs and no label is used. Optimizer stepping, gradient
+        accumulation, clipping, the LR schedule and the EMA work as in the detection step.
+
+        Args:
+            samples: The batch of images.
+            batch_idx: Batch index within the epoch.
+            batch_size: Number of images in the batch.
+
+        Returns:
+            The detached loss.
+        """
+        assert self._align_teacher is not None
+        teacher = self._align_teacher[0]
+        if next(teacher.parameters()).device != samples.tensors.device:
+            teacher.to(samples.tensors.device)
+        loss = backbone_align_loss(self.model, teacher, samples)
+        logger.info("TRAIN_LOSS_DONE: epoch=%s batch=%d loss=%.6f",
+                    self.current_epoch, batch_idx + 1, float(loss.detach().cpu()))
+        train_log_on_step = bool(self.train_config.train_log_on_step)
+        self.log(
+            "train/loss",
+            loss,
+            prog_bar=True,
+            on_step=train_log_on_step,
+            on_epoch=True,
+            sync_dist=bool(self.train_config.train_log_sync_dist),
+            batch_size=batch_size,
+        )
+        if not self._use_manual_optimization:
+            return loss
+        optimizer = self.optimizers()
+        if isinstance(optimizer, list):
+            optimizer = optimizer[0]
+        should_step = self._should_step_optimizer(batch_idx)
+        sync_context = (
+            optimizer.toggle_model(sync_grad=should_step)
+            if isinstance(optimizer, LightningOptimizer)
+            else nullcontext()
+        )
+        with sync_context:
+            # A mean over each microbatch: dividing by the window length gives the mean over the window.
+            self.manual_backward(loss / max(1, int(self.train_config.grad_accum_steps)))
+        if should_step:
+            self._step_optimizer(optimizer)
+        return loss.detach()
 
     def _aux_aggregate_map(self, loss_dict: dict[str, Tensor], weight_dict: dict[str, float]) -> dict[str, str | None]:
         """Return the memoized ``loss_name -> aggregate train/ key`` map for the current loss_dict keys.

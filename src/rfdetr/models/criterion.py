@@ -32,6 +32,7 @@ from rfdetr.models.heads.segmentation import (
     point_sample,
 )
 from rfdetr.models.matcher import HungarianMatcher
+from rfdetr.models.part_units import part_only_images, strip_part_only
 from rfdetr.models.math import accuracy
 from rfdetr.utilities import box_ops
 from rfdetr.utilities.distributed import get_world_size, is_dist_avail_and_initialized
@@ -486,6 +487,47 @@ _WHOLEBODY_PART_NAMES = (("body", 0, 17), ("foot", 17, 23), ("face", 23, 91), ("
 _WHOLEBODY_PARTS = tuple((start, end) for _, start, end in _WHOLEBODY_PART_NAMES)
 
 
+def _without_class_gradient(outputs: dict[str, Any], images: Tensor) -> dict[str, Any]:
+    """Outputs whose class scores carry no gradient for the marked images (the input is not modified).
+
+    Applies to the final layer, every auxiliary layer and the encoder outputs. The scores keep their values, so the
+    class loss of a marked image is still part of the reported loss, as a constant.
+
+    Args:
+        outputs: Model output dictionary with ``pred_logits`` ``[B, N, C]``.
+        images: Boolean ``[B]``: ``True`` for an image whose class scores are not trained.
+
+    Returns:
+        ``outputs`` itself when no image is marked, else a copy with the marked images' scores detached.
+
+    Examples:
+        >>> logits = torch.zeros(2, 3, 1, requires_grad=True)
+        >>> outputs = {"pred_logits": logits, "aux_outputs": [{"pred_logits": logits}]}
+        >>> masked = _without_class_gradient(outputs, torch.tensor([True, False]))
+        >>> (masked["pred_logits"].sum() + masked["aux_outputs"][0]["pred_logits"].sum()).backward()
+        >>> logits.grad[:, 0, 0].tolist()
+        [0.0, 2.0]
+        >>> _without_class_gradient(outputs, torch.tensor([False, False])) is outputs
+        True
+    """
+    if not bool(images.any()):
+        return outputs
+
+    def layer_without_gradient(layer: dict[str, Any]) -> dict[str, Any]:
+        logits = layer.get("pred_logits")
+        if logits is None:
+            return layer
+        marked = images.to(logits.device).view(-1, *([1] * (logits.dim() - 1)))
+        return {**layer, "pred_logits": torch.where(marked, logits.detach(), logits)}
+
+    masked = dict(layer_without_gradient(outputs))  # a copy: the entries below are replaced in it
+    if "aux_outputs" in masked:
+        masked["aux_outputs"] = [layer_without_gradient(layer) for layer in masked["aux_outputs"]]
+    if "enc_outputs" in masked:
+        masked["enc_outputs"] = layer_without_gradient(masked["enc_outputs"])
+    return masked
+
+
 class _PartFAMO(nn.Module):
     """FAMO (Liu et al., NeurIPS 2023) over the five COCO-WholeBody parts.
 
@@ -589,6 +631,7 @@ class SetCriterion(nn.Module):
         keypoint_famo: bool = False,
         keypoint_famo_lr: float = 0.025,
         keypoint_famo_gamma: float = 0.01,
+        part_unit_groups: list[list[int]] | None = None,
     ) -> None:
         """Create the criterion.
 
@@ -605,8 +648,12 @@ class SetCriterion(nn.Module):
             keypoint_famo: balance the COCO-WholeBody parts with FAMO (needs 133 ``keypoint_loss_weights``)
             keypoint_famo_lr: FAMO logit learning rate (Adam)
             keypoint_famo_gamma: FAMO logit weight decay
+            part_unit_groups: parts as ``[start, end)`` keypoint ranges when the model trains part units
+                (``keypoint_part_anchor_units``): part-only instances are removed from the targets, and the keypoint
+                loss of the model's part units (``outputs["part_units"]``) is added to the keypoint losses
         """
         super().__init__()
+        self.part_unit_groups = [[int(start), int(end)] for start, end in (part_unit_groups or [])]
         self.num_classes = num_classes
         self.matcher = matcher
         self.weight_dict = weight_dict
@@ -707,6 +754,12 @@ class SetCriterion(nn.Module):
             3.0
         """
         group_detr = self.group_detr if self.training else 1
+        part_unit_groups = getattr(self, "part_unit_groups", None)
+        if part_unit_groups:
+            # Part-only instances are not targets of the matched losses; every part unit is one more target.
+            targets = strip_part_only(targets, part_unit_groups)
+        part_units = outputs.get("part_units") if part_unit_groups else None
+        num_part_units = int(part_units["keypoints"].shape[0]) if part_units is not None else 0
         if targets and "valid" in targets[0]:
             # Fixed-size target padding: only the real rows count toward the denominator, and the
             # count is kept as a device tensor so reading it never syncs to the host.
@@ -718,7 +771,7 @@ class SetCriterion(nn.Module):
             if not self.sum_group_losses:
                 num_boxes_tensor = num_boxes_tensor * group_detr
         else:
-            num_boxes = sum(len(t["labels"]) for t in targets)
+            num_boxes = sum(len(t["labels"]) for t in targets) + num_part_units
             if not self.sum_group_losses:
                 num_boxes = num_boxes * group_detr
             num_boxes_tensor = torch.as_tensor(num_boxes, dtype=torch.float, device=self._output_device(outputs))
@@ -1102,21 +1155,28 @@ class SetCriterion(nn.Module):
         target_boxes = torch.cat([target["boxes"][j] for target, (_, j) in zip(targets, indices)], dim=0)
         target_areas = target_boxes[:, 2] * target_boxes[:, 3]
 
-        loss_l1, loss_findable, loss_visible, loss_nll = compute_l1_keypoint_loss(
-            all_pred_keypoints=src_keypoints,
-            target_keypoints=target_keypoints.to(src_keypoints.device),
-            target_classes=target_classes.to(src_keypoints.device),
-            target_areas=target_areas.to(src_keypoints.device),
-            num_keypoints_per_class=self.num_keypoints_per_class,
-            keypoint_weights=self._keypoint_weights(),
-        )
-
-        return {
-            "loss_keypoints_l1": loss_l1.sum() / num_boxes,
-            "loss_keypoints_findable": loss_findable.sum() / num_boxes,
-            "loss_keypoints_visible": loss_visible.sum() / num_boxes,
-            "loss_keypoints_nll": loss_nll.sum() / num_boxes,
-        }
+        names = ("l1", "findable", "visible", "nll")
+        # ``pred_keypoints_base`` (part branch, whole model trained): the original model's keypoints, with gradient
+        # in the channels the branch replaced in ``pred_keypoints``. Same loss, same targets, added under the same
+        # keys: the part boxes are computed from these keypoints, so they stay trained.
+        predictions = [src_keypoints]
+        if "pred_keypoints_base" in outputs:
+            predictions.append(outputs["pred_keypoints_base"][idx])
+        losses: dict[str, Tensor] = {}
+        for prediction in predictions:
+            values = compute_l1_keypoint_loss(
+                all_pred_keypoints=prediction,
+                target_keypoints=target_keypoints.to(prediction.device),
+                target_classes=target_classes.to(prediction.device),
+                target_areas=target_areas.to(prediction.device),
+                num_keypoints_per_class=self.num_keypoints_per_class,
+                keypoint_weights=self._keypoint_weights(),
+            )
+            for name, value in zip(names, values):
+                key = f"loss_keypoints_{name}"
+                term = value.sum() / num_boxes
+                losses[key] = losses[key] + term if key in losses else term
+        return losses
 
     def _keypoint_weights(self) -> Tensor | None:
         """Per-keypoint loss weights of this step: FAMO's dynamic part shares, else ``keypoint_loss_weights``."""
@@ -1629,6 +1689,91 @@ class SetCriterion(nn.Module):
             >>> criterion.forward(outputs, targets, num_boxes=1.0)
             {}
         """
+        part_unit_groups = getattr(self, "part_unit_groups", None)
+        if not part_unit_groups:
+            return self._matched_losses(outputs, targets, num_boxes)
+        # Part units: part-only instances take no part in matching; the units' own keypoint loss is added.
+        # An image with part-only instances (a canvas of face / hand crops) shows people without a person label:
+        # its class scores get no gradient, so those people are not trained as background.
+        outputs = _without_class_gradient(outputs, part_only_images(targets, part_unit_groups))
+        targets = strip_part_only(targets, part_unit_groups)
+        normalizer = (
+            self.num_boxes_for_targets(outputs, targets)
+            if num_boxes is None
+            else torch.as_tensor(num_boxes, dtype=torch.float, device=self._output_device(outputs))
+        )
+        losses = self._matched_losses(outputs, targets, normalizer)
+        for key, value in self._part_unit_losses(outputs, normalizer).items():
+            losses[key] = losses[key] + value
+        losses.update(self._part_score_loss(outputs, normalizer))
+        return losses
+
+    @staticmethod
+    def _part_score_loss(outputs: dict[str, Any], num_boxes: Tensor) -> dict[str, Tensor]:
+        """Loss of the part scorer (``rfdetr.models.part_tokens``): binary cross-entropy per token.
+
+        ``pred_part_scores`` ``[B, Hc, Wc]`` are logits; ``part_score_targets`` is 1 inside a labelled part's box, 0
+        outside and -1 on padding (ignored). The mean over an image's tokens, summed over the images, divided by
+        ``num_boxes`` as every weighted loss. Empty without part tokens.
+
+        Examples:
+            >>> outputs = {"pred_part_scores": torch.zeros(1, 1, 2),
+            ...            "part_score_targets": torch.tensor([[[1.0, -1.0]]])}
+            >>> round(float(SetCriterion._part_score_loss(outputs, torch.tensor(1.0))["loss_part_score"]), 4)
+            0.6931
+        """
+        logits = outputs.get("pred_part_scores")
+        target = outputs.get("part_score_targets")
+        if logits is None or target is None:
+            return {}
+        valid = (target >= 0).to(logits.dtype).float()
+        loss = F.binary_cross_entropy_with_logits(logits.float(), target.clamp(min=0).float(), reduction="none")
+        per_image = (loss * valid).flatten(1).sum(dim=1) / valid.flatten(1).sum(dim=1).clamp(min=1.0)
+        return {"loss_part_score": per_image.sum() / num_boxes}
+
+    def _part_unit_losses(self, outputs: dict[str, Any], num_boxes: Tensor) -> dict[str, Tensor]:
+        """Keypoint loss of the model's part units, per decoder layer, under the matched keypoint losses' keys.
+
+        ``outputs["part_units"]`` holds ``pred_keypoints`` ``[L, U, K, 8]`` and the units' targets (see
+        ``LWDETR._part_unit_outputs``). A unit is predicted once, a matched person once per query group, so with
+        ``num_boxes`` counting every group the units' sum is multiplied by the group count: a unit weighs as much as
+        a person. Layers ``0..L-2`` use the auxiliary keys ``_<i>``, the last layer the plain keys; a layer whose keys
+        the matched losses did not produce is skipped. ``outputs["part_units"]["first_layer"]`` (part regions: 1)
+        is the decoder layer of ``pred_keypoints[0]`` when the units have no output for the first layers.
+        """
+        units = outputs.get("part_units")
+        if units is None or "keypoints" not in self.losses:
+            return {}
+        predictions = units["pred_keypoints"]
+        first_layer = int(units.get("first_layer", 0))
+        num_layers = predictions.shape[0] + first_layer
+        has_aux = bool(outputs.get("aux_outputs"))
+        group_scale = 1.0 if self.sum_group_losses or not self.training else float(self.group_detr)
+        losses: dict[str, Tensor] = {}
+        for layer in range(first_layer, num_layers):
+            if layer < num_layers - 1 and not has_aux:
+                continue
+            suffix = "" if layer == num_layers - 1 else f"_{layer}"
+            loss_l1, loss_findable, loss_visible, loss_nll = compute_l1_keypoint_loss(
+                all_pred_keypoints=predictions[layer - first_layer],
+                target_keypoints=units["keypoints"].to(predictions.device),
+                target_classes=units["labels"].to(predictions.device),
+                target_areas=units["areas"].to(predictions.device),
+                num_keypoints_per_class=self.num_keypoints_per_class,
+                keypoint_weights=self._keypoint_weights(),
+            )
+            for name, value in (("l1", loss_l1), ("findable", loss_findable), ("visible", loss_visible),
+                                ("nll", loss_nll)):
+                losses[f"loss_keypoints_{name}{suffix}"] = value.sum() * group_scale / num_boxes
+        return losses
+
+    def _matched_losses(
+        self,
+        outputs: dict[str, Any],
+        targets: list[dict[str, Tensor]],
+        num_boxes: Tensor | float | None = None,
+    ) -> dict[str, Tensor]:
+        """Losses of the matched predictions: the body of :meth:`forward` (same arguments and result)."""
         group_detr = self.group_detr if self.training else 1
         outputs_without_aux = {k: v for k, v in outputs.items() if k != "aux_outputs"}
 

@@ -1,4 +1,9 @@
 # ------------------------------------------------------------------------
+# COMET3D: modified for the DINOv3 ConvNeXt backbone (clear error for non-RGB input)
+# Copyright (c) 2026 Ashesh Vasalya (avasalya, asheshvasalya@gmail.com). All Rights Reserved.
+# Adapted from RF-DETR (original notice below). Licensed under the Apache License, Version 2.0
+# ------------------------------------------------------------------------
+# ------------------------------------------------------------------------
 # RF-DETR
 # Copyright (c) 2025 Roboflow. All Rights Reserved.
 # Licensed under the Apache License, Version 2.0 [see LICENSE for details]
@@ -164,6 +169,8 @@ def _build_model_context(model_config: ModelConfig, *, trust_checkpoint: bool = 
         import copy
 
         backbone = cast(Backbone, nn_model.backbone[0])
+        if not hasattr(backbone.encoder, "encoder"):
+            raise NotImplementedError(f"num_channels != 3 is only supported for DINOv2 encoders, not {model_config.encoder!r}.")
         proj = backbone.encoder.encoder.embeddings.patch_embeddings.projection
         new_proj = copy.deepcopy(proj)
         new_proj.in_channels = model_config.num_channels

@@ -73,6 +73,8 @@ class RFDETREMACallback(Callback):
         self._pending_average_state_dict: dict[str, Any] | None = None
         self._xla_optimizer_hook: RemovableHandle | None = None
         self._fused_optimizer: Any | None = None
+        # True for a part-branch model (set in on_fit_start): frozen weights must stay bit-identical in the average.
+        self._exact_frozen = False
         self._swa_count = 0
         self._swa_last_step = -1
 
@@ -149,6 +151,11 @@ class RFDETREMACallback(Callback):
         # Two non-atomic in-place ops: a failure between them (e.g. a future dtype/shape
         # mismatch) would leave averaged_params scaled-but-not-added, with no rollback.
         # Accepted risk — AveragedModel pairs matching tensors, so this cannot occur today.
+        if self._exact_frozen:
+            # Part branch: ``ema + (1 - decay) * (model - ema)`` leaves a tensor that equals the model's (every frozen
+            # weight) bit-identical; ``ema * decay + model * (1 - decay)`` would move it by rounding at every step.
+            torch._foreach_lerp_(averaged_params, model_params, 1.0 - effective_decay)
+            return
         torch._foreach_mul_(averaged_params, effective_decay)
         torch._foreach_add_(averaged_params, model_params, alpha=1.0 - effective_decay)
 
@@ -287,6 +294,8 @@ class RFDETREMACallback(Callback):
         # AveragedModel evaluates n_averaged in Python. Keep that control-flow
         # counter eager while its copied parameters remain on the XLA device.
         averaged_model_device = None if device.type == "xla" else device
+        part_branch = getattr(getattr(pl_module, "model", None), "keypoint_part_branch", None)
+        self._exact_frozen = isinstance(part_branch, list) and bool(part_branch)
         self._average_model = AveragedModel(
             model=pl_module,
             device=averaged_model_device,

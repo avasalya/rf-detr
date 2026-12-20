@@ -34,6 +34,7 @@ from rfdetr.datasets.transforms import Normalize
 from rfdetr.export._backend import _BackboneExport
 from rfdetr.models.backbone.backbone import Backbone
 from rfdetr.models.backbone.dinov2 import DinoV2
+from rfdetr.models.backbone.dinov3_vit import DinoV3ViT
 from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
@@ -166,7 +167,8 @@ def resolve_output_names(
 
     A backbone-only export emits one name per projector scale, followed by the cross-attention levels when the
     backbone has a separate cross-attention projector. The full detector emits ``dets``/``labels``, plus the
-    task-specific third output.
+    task-specific third output; a keypoint model with a part branch (``keypoint_part_branch``) adds
+    ``keypoints_score``.
 
     Args:
         model_config: Configuration of the model being exported.
@@ -181,6 +183,9 @@ def resolve_output_names(
         >>> config = SimpleNamespace(projector_scale=["P4"], segmentation_head=True, use_grouppose_keypoints=False)
         >>> resolve_output_names(config, backbone_only=False, backbone=None)
         ['dets', 'labels', 'masks']
+        >>> config = SimpleNamespace(segmentation_head=False, use_grouppose_keypoints=True, keypoint_part_branch=[23])
+        >>> resolve_output_names(config, backbone_only=False, backbone=None)
+        ['dets', 'labels', 'keypoints', 'keypoints_score']
     """
     if backbone_only:
         if backbone is None:
@@ -197,6 +202,9 @@ def resolve_output_names(
     if model_config.segmentation_head:
         return ["dets", "labels", "masks"]
     if model_config.use_grouppose_keypoints:
+        if getattr(model_config, "keypoint_part_branch", None):
+            # Part branch: the original model's own keypoints follow; the person score is computed from them.
+            return ["dets", "labels", "keypoints", "keypoints_score"]
         return ["dets", "labels", "keypoints"]
     return ["dets", "labels"]
 
@@ -270,7 +278,7 @@ def prepare_export_graph(
     # DINOv2's antialiased bicubic interpolation, which has no ONNX symbolic (`aten::_upsample_bicubic2d_aa`
     # is unsupported). Precomputing here (outside the trace) keeps that op out of the traced graph.
     for backbone_module in model.modules():
-        if isinstance(backbone_module, DinoV2):
+        if isinstance(backbone_module, (DinoV2, DinoV3ViT)):  # DINOv3 ViT: rotary angles precomputed for the shape
             backbone_module.shape = shape
             backbone_module.export()
 

@@ -27,7 +27,20 @@ from pydantic_core import PydanticUndefined
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler, ReduceLROnPlateau
 
-EncoderName: TypeAlias = Literal["dinov2_windowed_small", "dinov2_windowed_base", "dinov2_registers_windowed_small"]
+EncoderName: TypeAlias = Literal[
+    "dinov2_windowed_small",
+    "dinov2_windowed_base",
+    "dinov2_registers_windowed_small",
+    # DINOv3 ConvNeXt (COMET3D): out_feature_indexes are stage indices; patch_size * num_windows must be a multiple of 32.
+    "dinov3_convnext_tiny",
+    "dinov3_convnext_small",
+    "dinov3_convnext_base",
+    "dinov3_convnext_large",
+    # DINOv3 ViT (COMET3D): patch_size must be 16; num_windows 1 keeps the released global attention.
+    "dinov3_vit_small",
+    "dinov3_vit_small_plus",
+    "dinov3_vit_base",
+]
 #: Dataset layout selectable via ``TrainConfig.dataset_file``. The builder registry that resolves each name lives
 #: in ``rfdetr.datasets``; this alias is the single typed source of the accepted names.
 DatasetFile: TypeAlias = Literal["coco", "o365", "roboflow", "yolo", "webdataset"]
@@ -524,13 +537,15 @@ def _desugar_optimizer_callable(
 
 _MANAGED_SCHEDULER_PRESETS = {"step", "cosine", "flat_cosine", "adaptive", "plateau_swa"}
 #: Default values used when managed step/cosine/flat_cosine scheduler kwargs are omitted.
-#: ``flat_cosine`` (DEIM/RTMO style): warmup, flat LR for ``flat_ratio`` of the run, cosine to ``min_factor``; with
+#: ``flat_cosine`` (DEIM/RTMO style): warmup, flat LR for ``flat_ratio`` of the run, cosine to ``min_factor``, reached
+#: at ``decay_end_ratio`` of the run (1.0 = the end; below 1 the LR stays at ``min_factor`` after it); with
 #: ``plateau_patience > 0`` the whole curve is also scaled by ``plateau_factor`` each time the best-model metric has
 #: not improved by ``plateau_min_delta`` for that many validations (floor ``plateau_min_scale``).
 _MANAGED_SCHEDULER_DEFAULTS: dict[str, int | float] = {
     "lr_drop": 100,
     "min_factor": 0.0,
     "flat_ratio": 0.6,
+    "decay_end_ratio": 1.0,
     "plateau_patience": 0,
     "plateau_factor": 0.3,
     "plateau_min_scale": 0.01,
@@ -774,6 +789,81 @@ class ModelConfig(BaseConfig):
     # proposals are score-sorted); remaining queries skip it. ``0`` means all queries.
     detrpose_across_topk: int = 100
     grouppose_keypoint_dim_downscale: int = 1
+    # Part branch (grouppose only): the keypoint indices a second, separately trained copy of the keypoint path
+    # outputs (e.g. 23..132 = the 110 face and hand points of COCO-WholeBody). Every other weight is frozen and every
+    # other output stays the original model's. Empty = off.
+    keypoint_part_branch: list[int] = Field(default_factory=list)
+    # Part anchors (needs keypoint_part_branch): the parts as [start, end) keypoint ranges (e.g. [[23, 91], [91, 112],
+    # [112, 133]] = face, left hand, right hand of COCO-WholeBody). The branch then runs after the original decoder,
+    # reads the feature map around the tight box of each part's original keypoints, and outputs a correction to the
+    # original keypoints. Empty = off.
+    keypoint_part_anchors: list[list[int]] = Field(default_factory=list)
+    # Part units (needs keypoint_part_anchors; training only): the branch is also trained on ground-truth part boxes,
+    # of people and of part-only instances (annotations with keypoints of one part and no person, from face / hand
+    # datasets), with a learned "no person" query in place of the person query. Part-only instances are left out of
+    # matching and of the box / class losses.
+    keypoint_part_anchor_units: bool = False
+    # Box noise of the part units' boxes: box_noise_scale of "DN-DETR: Accelerate DETR Training by Introducing Query
+    # DeNoising" (https://arxiv.org/abs/2203.01305), its default.
+    keypoint_part_anchor_noise: float = 0.4
+    # Box output (needs keypoint_part_anchors): a person's branch keypoints are "part box centre + head output * part
+    # box size" (other channels: the head output), the same function the part units train, so what the units learn is
+    # what runs at inference. False: "original keypoint + head output * part box size" (a correction).
+    keypoint_part_anchor_box_output: bool = False
+    # Part fine map (needs keypoint_part_anchors): the branch reads its own feature map at this stride (8 or 4) in
+    # place of the frozen model's stride-12 map. The map is built beside the frozen backbone from a few convolutions
+    # on the input image and the frozen map resized, after the Spatial Tuning Adapter of "Real-Time Object Detection
+    # Meets DINOv3" (https://arxiv.org/abs/2509.20787). 0 = off.
+    keypoint_part_fine_stride: Literal[0, 4, 8] = 0
+    # Keypoint fine map (GroupPose keypoint decoder, one feature level): every keypoint token reads a feature map at
+    # this stride (8 or 4) in place of the projector's map. Same module as the part fine map
+    # (rfdetr.models.part_fine_map), here trained with the whole model: a few convolutions on the input image, fused
+    # with the map the keypoint tokens read before (resized). With a part branch (needs
+    # keypoint_part_branch_freeze=False) the branch reads the same map, for people and for part units. 0 = off.
+    keypoint_fine_stride: Literal[0, 4, 8] = 0
+    # Part branch: True = only the branch trains, every other weight is frozen. False (needs keypoint_part_anchors) =
+    # the whole model trains with the branch (new backbone, keypoint fine map); the original keypoints of the
+    # branch's parts, which give the part boxes, then keep their own loss.
+    keypoint_part_branch_freeze: bool = True
+    # Block tuning (needs keypoint_part_anchors and keypoint_part_branch_freeze=True): these encoder blocks
+    # (zero-based) train in place with the part branch, every other weight stays frozen, and only the part branch's
+    # loss reaches them (the frozen decoder reads the projectors' maps detached). After "S2HAND: Accuracy-Preservation Trade-Offs
+    # for Hand Specialization in Whole-Body Pose Models" (https://arxiv.org/abs/2611.10416): the hand decoder plus
+    # three neighbouring Transformer blocks, picked by their sensitivity to the hand loss
+    # (rfdetr.training.block_fisher, TrainConfig.block_fisher_batches). None = off.
+    keypoint_part_branch_tune_blocks: list[int] | None = None
+    # Part regions (GroupPose keypoint decoder, no part branch): the parts as [start, end) keypoint ranges (e.g.
+    # [[23, 91], [91, 112], [112, 133]] = face, left hand, right hand of COCO-WholeBody). From the second decoder
+    # layer on, the keypoint tokens of a part read the feature map around the tight box of that part's keypoints from
+    # the layer before, in place of the person box, and get that box as an added positional query (zero before
+    # training). The whole model trains; no second decoder and no extra tokens. After the per-layer reference
+    # regions of "Single-Query Person-Centric Bimanual Hand-Object Interaction Detection"
+    # (https://arxiv.org/abs/2609.12155). Empty = off.
+    keypoint_part_regions: list[list[int]] = Field(default_factory=list)
+    # Part tokens (needs keypoint_part_regions, keypoint_fine_stride and a windowed DINOv2 encoder): the indices of
+    # the neighbouring encoder blocks (the ones the block sensitivity probe picks for the face and hand loss) that
+    # also run finer tokens of the 8 best-scored face / hand tiles; the result is added to the keypoint fine map
+    # (rfdetr.models.part_tokens). Empty = off.
+    keypoint_part_tokens: list[int] = Field(default_factory=list)
+    # Part tokens: tiles kept per image and the enlargement of a tile (2 = patch 6, 3 = patch 4 at patch 12).
+    # COCO-WholeBody val at 672 px, faces and hands of at most a tile's size (48 px), fixed tile grid: all fall in 8
+    # tiles in 80% of the images with any, in 16 tiles in 94% (60% and 82% with 11 to 14 people).
+    keypoint_part_token_tiles: int = Field(default=8, ge=1)
+    keypoint_part_token_zoom: Literal[2, 3] = 2
+    # Part tokens: tiles placed at the score peaks without overlap in place of the fixed tile grid (the grid splits a
+    # small face or hand over 4 tiles at the median on COCO-WholeBody val at 672 px).
+    keypoint_part_token_centred: bool = False
+    # Part tokens, training: the tokens the decoder's face and hand keypoint tokens sample most are added to the
+    # scorer's targets ("Sparse DETR: Efficient End-to-End Object Detection with Learnable Sparsity",
+    # https://arxiv.org/abs/2111.14330, decoder cross-attention map).
+    keypoint_part_token_dam: bool = False
+    # Part tokens: the part regions the scorer is trained on (a subset of keypoint_part_regions), e.g. face and hands
+    # only when the feet are part regions too. Empty = every part region.
+    keypoint_part_token_regions: list[list[int]] = Field(default_factory=list)
+    # Keypoint fine map: upsample the map the keypoint tokens read with a trainable guided filter guided by the
+    # image convolutions, in place of bilinear interpolation alone ("Fast End-to-End Trainable Guided Filter",
+    # https://arxiv.org/abs/1803.05619). Starts as the plain fine map. Needs keypoint_fine_stride.
+    keypoint_fine_guided: bool = False
     dual_projector: bool = False
     dual_projector_kp_only: bool = False
     num_keypoints_per_class: list[int] = Field(default_factory=list)
@@ -781,6 +871,9 @@ class ModelConfig(BaseConfig):
     mask_downsample_ratio: int = 4
     backbone_lora: bool = False
     freeze_encoder: bool = False
+    # DINOv3 encoders only: load the encoder's own hub weights even when pretrain_weights is set. Needed to warm-start
+    # from a checkpoint with another backbone (its encoder and projector weights are dropped at load time).
+    load_encoder_weights: bool = False
     license: str = "Apache-2.0"
     model_name: str | None = Field(
         default=None,
@@ -791,6 +884,74 @@ class ModelConfig(BaseConfig):
             "without inspecting ``pretrain_weights``."
         ),
     )
+
+    @model_validator(mode="after")
+    def _check_convnext_divisor(self) -> "ModelConfig":
+        """Require input padding to a multiple of 32 for DINOv3 ConvNeXt encoders (stride of their last stage).
+
+        RF-DETR pads every batch and picks multi-scale sizes as multiples of ``patch_size * num_windows``.
+        """
+        block = self.patch_size * self.num_windows
+        if self.encoder.startswith("dinov3_convnext_") and block % 32:
+            raise ValueError(
+                f"DINOv3 ConvNeXt needs patch_size * num_windows to be a multiple of 32, got {block} "
+                f"(patch_size={self.patch_size}, num_windows={self.num_windows}). Use patch_size=32, num_windows=1."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_part_branch_training(self) -> "ModelConfig":
+        """Reject part-branch option sets the model cannot train."""
+        if self.keypoint_fine_stride and self.keypoint_part_fine_stride:
+            raise ValueError(
+                "keypoint_fine_stride and keypoint_part_fine_stride cannot both be set: with keypoint_fine_stride the "
+                "part branch reads the keypoint fine map."
+            )
+        if not self.keypoint_part_branch_freeze and not self.keypoint_part_anchors:
+            raise ValueError("keypoint_part_branch_freeze=False needs keypoint_part_anchors.")
+        if self.keypoint_part_regions and self.keypoint_part_branch:
+            raise ValueError("keypoint_part_regions cannot be combined with keypoint_part_branch.")
+        if self.keypoint_part_tokens and not (self.keypoint_part_regions and self.keypoint_fine_stride):
+            raise ValueError("keypoint_part_tokens needs keypoint_part_regions and keypoint_fine_stride.")
+        if (self.keypoint_part_token_centred or self.keypoint_part_token_dam) and not self.keypoint_part_tokens:
+            raise ValueError("keypoint_part_token_centred and keypoint_part_token_dam need keypoint_part_tokens.")
+        if self.keypoint_part_token_regions:
+            if not self.keypoint_part_tokens:
+                raise ValueError("keypoint_part_token_regions needs keypoint_part_tokens.")
+            regions = {tuple(region) for region in self.keypoint_part_regions}
+            if any(tuple(region) not in regions for region in self.keypoint_part_token_regions):
+                raise ValueError("keypoint_part_token_regions must be part regions (keypoint_part_regions).")
+        if self.keypoint_fine_guided and not self.keypoint_fine_stride:
+            raise ValueError("keypoint_fine_guided needs keypoint_fine_stride.")
+        if self.keypoint_fine_stride and self.keypoint_part_branch and self.keypoint_part_branch_freeze:
+            raise ValueError(
+                "keypoint_fine_stride with keypoint_part_branch needs keypoint_part_branch_freeze=False (the keypoint "
+                "fine map is trained with the whole model)."
+            )
+        if self.keypoint_part_branch_tune_blocks is not None:
+            blocks = self.keypoint_part_branch_tune_blocks
+            if not blocks or len(set(blocks)) != len(blocks) or min(blocks) < 0:
+                raise ValueError(
+                    f"keypoint_part_branch_tune_blocks needs distinct block indices >= 0, got {blocks}."
+                )
+            if not (self.keypoint_part_branch and self.keypoint_part_anchors and self.keypoint_part_branch_freeze):
+                raise ValueError(
+                    "keypoint_part_branch_tune_blocks needs keypoint_part_branch, keypoint_part_anchors and "
+                    "keypoint_part_branch_freeze=True."
+                )
+            if self.keypoint_part_fine_stride:
+                raise ValueError(
+                    "keypoint_part_branch_tune_blocks cannot be combined with keypoint_part_fine_stride: the part "
+                    "branch must read the projectors' maps."
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _check_dinov3_vit_patch(self) -> "ModelConfig":
+        """Require patch size 16 for DINOv3 ViT encoders (the patch size of the released models)."""
+        if self.encoder.startswith("dinov3_vit_") and self.patch_size != 16:
+            raise ValueError(f"DINOv3 ViT needs patch_size=16, got patch_size={self.patch_size}.")
+        return self
 
     @model_validator(mode="after")
     def _sync_pe_with_resolution(self) -> "ModelConfig":
@@ -1276,6 +1437,41 @@ class TrainConfig(BaseConfig):
 
     lr: float = 1e-4
     lr_encoder: float = 1.5e-4
+    # LR of the projectors and the keypoint fine map (``rfdetr.training.param_groups.NEW_PART_PREFIXES``): the parts
+    # that start from random weights when a trained decoder gets a new encoder. None = ``lr``, as before.
+    lr_new_parts: float | None = Field(default=None, gt=0)
+    # LR of the encoder blocks tuned with the part branch (ModelConfig.keypoint_part_branch_tune_blocks). None = the
+    # encoder's layer-decayed LR. S2HAND (https://arxiv.org/abs/2611.10416): decoder 2e-5, tuned blocks 2e-6.
+    lr_tune_blocks: float | None = Field(default=None, gt=0)
+    # S2HAND split ("S2HAND: Accuracy-Preservation Trade-Offs for Hand Specialization in Whole-Body Pose Models",
+    # https://arxiv.org/abs/2611.10416: hand branch 2e-5, tuned encoder blocks 2e-6, the rest frozen).
+    # lr_part_pieces: LR of the pieces the part-region model adds (``rfdetr.training.param_groups.PART_PIECE_PREFIXES``:
+    # part regions, part units, part tokens, keypoint fine map). lr_part_token_blocks: LR of the encoder blocks that
+    # run the part tokens (ModelConfig.keypoint_part_tokens).
+    # train_only_part_pieces: only those two train, everything else stays as loaded. None / False = off.
+    lr_part_pieces: float | None = Field(default=None, gt=0)
+    lr_part_token_blocks: float | None = Field(default=None, gt=0)
+    train_only_part_pieces: bool = False
+    # New heads first (needs ModelConfig.keypoint_part_regions): only the part-region pieces train
+    # (``rfdetr.training.param_groups.PART_REGION_PREFIXES``); the loaded model stays exactly as trained. A second run
+    # that starts from this run's checkpoint with the option off then trains everything: head first, then all, after
+    # "Fine-Tuning can Distort Pretrained Features and Underperform Out-of-Distribution"
+    # (https://arxiv.org/abs/2202.10054). False = off.
+    part_region_heads_only: bool = False
+    # Start of the part-region pieces (needs ModelConfig.keypoint_part_regions; applied after pretrain_weights, never
+    # on a resume): path of a checkpoint of a part-anchor model with box output. Its in-box head, part-box positional
+    # query, "no person" token and (with keypoint_fine_stride) the keypoint fine map's image convolutions are copied
+    # in place of the zero / random start (rfdetr.models.weights.load_part_region_init). None = off.
+    part_region_init_weights: str | None = None
+    # Block sensitivity probe on these keypoints only ([start, end) ranges, e.g. the face and hands): the probe's
+    # loss is the keypoint loss of these keypoints; box, class and every other keypoint get weight 0
+    # (rfdetr.training.block_fisher.restrict_loss_to_keypoints). Needs block_fisher_batches > 0. Empty = the whole
+    # training loss.
+    block_fisher_keypoints: list[list[int]] = Field(default_factory=list)
+    # Block sensitivity probe (rfdetr.training.block_fisher): > 0 = no optimizer step is taken; for the first this
+    # many batches the squared gradients of the loss are summed per encoder block, then every rank writes
+    # ``<output_dir>/block_fisher_rank<r>.json``. Run with keypoint_part_branch_tune_blocks = every block. 0 = off.
+    block_fisher_batches: int = Field(default=0, ge=0)
     batch_size: int | Literal["auto"] = 4
     # Gradient accumulation is an explicit opt-in, not a silent default: max out batch_size for the GPU first
     # and raise this only when memory forces a smaller physical batch. Defaulting to 1 (was 4) drops the
@@ -1378,6 +1574,8 @@ class TrainConfig(BaseConfig):
     eval_ema_only: bool = False
     num_workers: int = 2
     weight_decay: float = 1e-4
+    # False: no weight decay on biases and normalisation layers outside the encoder (the encoder never has any).
+    weight_decay_norm_bias: bool = True
     amp_dtype: AmpDtype = Field(
         default=_AMP_DTYPE_DEFAULT,
         description=(
@@ -1422,9 +1620,34 @@ class TrainConfig(BaseConfig):
     keypoint_pareto_parts: dict[str, float] = Field(default_factory=dict)
     # Epoch -> square training/validation resolution from that epoch on (e.g. {10: 672}); empty = fixed resolution.
     resolution_schedule: dict[int, int] = Field(default_factory=dict)
+    # Short epochs: each epoch trains on one of ``epoch_splits`` disjoint parts of the training set, reshuffled every
+    # ``epoch_splits`` epochs (1 = the whole set every epoch). Every epoch-unit setting then counts short epochs.
+    epoch_splits: int = Field(default=1, ge=1)
+    # No-augmentation epochs: the last ``no_aug_epochs`` epochs train without scale jitter and multi-scale, every image
+    # resized straight to ``ModelConfig.resolution`` (the horizontal flip stays), after ``no_aug_epoch`` of the
+    # released configs of "Real-Time Object Detection Meets DINOv3" (https://arxiv.org/abs/2509.20787). 0 = off.
+    no_aug_epochs: int = Field(default=0, ge=0)
+    # Backbone alignment (``rfdetr.training.backbone_align``): path of a checkpoint whose backbone is the frozen
+    # teacher. The model's encoder and projectors then train only to reproduce the teacher's backbone maps (L2, after
+    # "FitNets: Hints for Thin Deep Nets", https://arxiv.org/abs/1412.6550); everything else is frozen and no label is
+    # used. ``backbone_align_teacher_config`` lists the model settings in which the teacher's backbone differs from the
+    # model's (``encoder``, ``patch_size``, ``num_windows``, ``positional_encoding_size``). None = off.
+    backbone_align_teacher: str | None = None
+    backbone_align_teacher_config: dict[str, Any] = Field(default_factory=dict)
+    # Feature distillation (``rfdetr.training.feature_distill``): path of a checkpoint of the same architecture whose
+    # backbone is a frozen teacher. The model trains as usual plus ``distill_weight`` x the feature loss of "PKD:
+    # General Distillation Framework for Object Detectors via Pearson Correlation Coefficient"
+    # (https://arxiv.org/abs/2207.02039; 10 = its weight with a one-stage teacher, 6 with a two-stage teacher). The
+    # training images are built at ``distill_teacher_resolution``: the teacher reads them at that scale, the model
+    # resized down to ``ModelConfig.resolution`` ("Multi-Scale Aligned Distillation for Low-Resolution Detection",
+    # https://arxiv.org/abs/2109.06875). None = off.
+    distill_teacher: str | None = None
+    distill_teacher_resolution: int | None = Field(default=None, gt=0)
+    distill_weight: float = Field(default=10.0, gt=0)
     # Start from ``pretrain_weights`` with the checkpoint's keypoint precision outputs as trained. False (default):
     # they are reset to unit values, which suits a new dataset or keypoint schema. True: for a run that continues a
-    # trained model on the same data, so it starts as the checkpoint is.
+    # trained model on the same data (e.g. feature distillation), so its person scores and uncertainty loss start
+    # where the checkpoint left them.
     keep_keypoint_precision: bool = False
     # DINOv3 feature distillation (``rfdetr.training.dinov3_distill``): Hugging Face id (or local directory) of a frozen
     # DINOv3 ViT whose block maps the model's DINOv2 blocks at ``out_feature_indexes`` learn through one linear

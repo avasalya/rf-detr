@@ -16,12 +16,13 @@ from pytorch_lightning import LightningDataModule
 from torch.utils.data import DataLoader
 
 from rfdetr._namespace import _namespace_from_configs
-from rfdetr.config import AugmentationBackend, ModelConfig, TrainConfig
+from rfdetr.config import AugmentationBackend, ModelConfig, MultiScale, TrainConfig
 from rfdetr.datasets import build_dataset
 from rfdetr.datasets.aug_configs import AUG_CONFIG
 from rfdetr.datasets.webdataset.index import WebDatasetSplitUnavailableError
 from rfdetr.datasets.webdataset.load import WebDatasetDetection, build_webdataset_loader
 from rfdetr.datasets.yolo import YoloSplitUnavailableError
+from rfdetr.training.callbacks.epoch_split import epoch_split_indices
 from rfdetr.utilities.box_ops import box_xyxy_to_cxcywh
 from rfdetr.utilities.logger import get_logger
 from rfdetr.utilities.tensors import PackedTargets, make_collate_fn
@@ -147,6 +148,9 @@ class RFDETRDataModule(LightningDataModule):
         super().__init__()
         self.model_config = model_config
         self.train_config = train_config
+        # Set by NoAugTailCallback for the last epochs: the training dataset is then built without scale jitter and
+        # multi-scale (see setup).
+        self.no_aug_active = False
 
         # Backbone divisibility requirement: inputs with windowed attention must
         # have H and W divisible by patch_size * num_windows. The collate_fn
@@ -232,6 +236,10 @@ class RFDETRDataModule(LightningDataModule):
         resolution = self.model_config.resolution
         ns = _namespace_from_configs(self.model_config, self.train_config)
         if stage == "fit":
+            if self.no_aug_active:
+                # Every training image resized straight to the model resolution; the horizontal flip stays.
+                ns.multi_scale = MultiScale.OFF
+                ns.scale_jitter = False
             requested_backend = self.train_config.augmentation_backend
             # Keypoint transforms are incompatible with the Kornia GPU pipeline outright, so an
             # explicit 'kornia'/'gpu' request is rejected here -- before the CUDA readiness check
@@ -286,7 +294,12 @@ class RFDETRDataModule(LightningDataModule):
                     "Set pad_targets_to=None or augmentation_backend='cpu'/'albumentations'."
                 )
             if self._dataset_train is None:
-                self._dataset_train = build_dataset("train", ns, resolution)
+                # Feature distillation: the training images are built at the teacher's resolution; the training
+                # step resizes each batch down for the model (rfdetr.training.feature_distill).
+                train_resolution = resolution
+                if getattr(self.train_config, "distill_teacher", None):
+                    train_resolution = self.train_config.distill_teacher_resolution or resolution
+                self._dataset_train = build_dataset("train", ns, train_resolution)
             if self._dataset_val is None:
                 self._dataset_val = build_dataset("val", ns, resolution)
             # Build Kornia pipeline (once); use _kornia_setup_done so fallback paths
@@ -471,6 +484,22 @@ class RFDETRDataModule(LightningDataModule):
         batch_size = self._resolve_batch_size()
         if isinstance(dataset, WebDatasetDetection):
             return self._webdataset_loader(dataset, batch_size=batch_size, fixed_epoch=True)
+        epoch_splits = self.train_config.epoch_splits
+        if epoch_splits > 1:
+            # Short epochs: this epoch's part of the training set (EpochSplitCallback rebuilds the loader every epoch).
+            epoch: int = self.trainer.current_epoch if self.trainer else 0
+            seed = self.train_config.seed if self.train_config.seed is not None else 42
+            total = len(dataset)  # type: ignore[arg-type]
+            dataset = torch.utils.data.Subset(dataset, epoch_split_indices(total, epoch_splits, epoch, seed))
+            logger.info(
+                "Short epoch %d: part %d of %d of pass %d, %d of %d training samples",
+                epoch,
+                epoch % epoch_splits + 1,
+                epoch_splits,
+                epoch // epoch_splits,
+                len(dataset),
+                total,
+            )
         effective_batch_size = batch_size * self._effective_grad_accum_steps()
         num_workers = self._num_workers
 

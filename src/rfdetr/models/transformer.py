@@ -35,6 +35,7 @@ from rfdetr.models.heads.detrpose_v2 import DETRPoseV2Stream
 from rfdetr.models.heads.keypoints import ConditionalQueryInitializer, KeypointGate
 from rfdetr.models.math import MLP
 from rfdetr.models.ops.modules import MSDeformAttn
+from rfdetr.models.part_fine_map import PartFineMap, PartMemory
 from rfdetr.utilities.compiler import is_compiling
 from rfdetr.utilities.logger import get_logger
 
@@ -110,6 +111,39 @@ def gen_sineembed_for_position(pos_tensor: Tensor, dim: int = 128) -> Tensor:
     else:
         raise ValueError(f"Unknown pos_tensor shape(-1):{pos_tensor.size(-1)}")
     return pos
+
+
+def part_anchor_boxes(keypoints_xy: Tensor, person_boxes: Tensor, groups: Sequence[Sequence[int]]) -> Tensor:
+    """One reference box (cx, cy, w, h) per keypoint token: its part's box, or the person box.
+
+    The box of a part (``[start, end)`` keypoint range, e.g. the face or one hand) is the tight box around that
+    part's own keypoints; keypoints outside every part keep the person box. Detached: the boxes are anchors.
+
+    Args:
+        keypoints_xy: ``[..., K, 2]`` keypoints (image-normalised).
+        person_boxes: ``[..., 4]`` person boxes (cx, cy, w, h).
+        groups: the parts as ``[start, end)`` keypoint ranges.
+
+    Returns:
+        ``[..., K, 4]``.
+    """
+    # Built by concatenation along the keypoint axis (no in-place slice writes), so the export graph stays simple.
+    num_keypoints = keypoints_xy.shape[-2]
+    repeats = [1] * (person_boxes.dim() - 1)
+    person = person_boxes.unsqueeze(-2)
+    pieces = []
+    position = 0
+    for start, end in sorted((int(start), int(end)) for start, end in groups):
+        if start > position:
+            pieces.append(person.repeat(*repeats, start - position, 1))
+        points = keypoints_xy[..., start:end, :]
+        low, high = points.amin(dim=-2), points.amax(dim=-2)
+        box = torch.cat([(low + high) / 2, (high - low).clamp(min=1e-4)], dim=-1).to(person_boxes.dtype)
+        pieces.append(box.unsqueeze(-2).repeat(*repeats, end - start, 1))
+        position = end
+    if position < num_keypoints:
+        pieces.append(person.repeat(*repeats, num_keypoints - position, 1))
+    return torch.cat(pieces, dim=-2).detach()
 
 
 def gen_encoder_output_proposals(
@@ -273,6 +307,13 @@ class Transformer(nn.Module):
         num_registers: int = 0,
         dual_projector_kp_only: bool = False,
         detrpose_v2: dict[str, Any] | None = None,
+        keypoint_part_branch: bool = False,
+        keypoint_part_anchors: Sequence[Sequence[int]] | None = None,
+        keypoint_part_anchor_units: bool = False,
+        keypoint_part_fine_stride: int = 0,
+        keypoint_fine_stride: int = 0,
+        keypoint_fine_guided: bool = False,
+        keypoint_part_regions: Sequence[Sequence[int]] | None = None,
     ) -> None:
         super().__init__()
         self.encoder = None
@@ -297,6 +338,47 @@ class Transformer(nn.Module):
         # original-DETRPose stream built below.
         self.pose_stream_enabled = use_grouppose_keypoints and keypoint_decoder == "detrpose_v2"
         instance_keypoints = use_grouppose_keypoints and not self.pose_stream_enabled
+        # Part branch: a second copy of the GroupPose keypoint path (tokens, per-layer keypoint block) that reads the
+        # same person queries and feature map but never writes back into them. Its tokens travel behind the original
+        # ones on the keypoint axis: [B, N, K (original) + K (branch), C].
+        if keypoint_part_branch and not (instance_keypoints and keypoint_decoder == "grouppose" and two_stage):
+            raise ValueError("keypoint_part_branch needs keypoint_decoder='grouppose' with two_stage=True")
+        self.keypoint_part_branch = keypoint_part_branch
+        # Part anchors (needs the part branch): the branch runs after the original decoder, anchored at one box per
+        # part (see ``TransformerDecoder._part_anchor_pass``).
+        part_anchors = [(int(start), int(end)) for start, end in (keypoint_part_anchors or [])]
+        if part_anchors and not (keypoint_part_branch and lite_refpoint_refine and bbox_reparam):
+            raise ValueError(
+                "keypoint_part_anchors needs keypoint_part_branch with lite_refpoint_refine=True and bbox_reparam=True"
+            )
+        self.keypoint_part_anchors = part_anchors
+        # Part units (needs part anchors): the branch also runs on ground-truth part boxes in training, with a learned
+        # "no person" query in place of the person query (see ``rfdetr.models.part_units``).
+        if keypoint_part_anchor_units and not (part_anchors or keypoint_part_regions):
+            raise ValueError("keypoint_part_anchor_units needs keypoint_part_anchors or keypoint_part_regions")
+        if keypoint_part_anchor_units and inter_instance_kp_attn:
+            raise ValueError("keypoint_part_anchor_units does not support inter_instance_kp_attn")
+        self.keypoint_part_anchor_units = keypoint_part_anchor_units
+        # Part regions (GroupPose keypoints, no part branch): from the second decoder layer on, the keypoint tokens of
+        # each part read the feature map around the tight box of that part's keypoints from the layer before (see
+        # ``TransformerDecoder._part_region_references``). No second decoder and no extra tokens.
+        part_regions = [(int(start), int(end)) for start, end in (keypoint_part_regions or [])]
+        if part_regions and not (
+            instance_keypoints
+            and keypoint_decoder == "grouppose"
+            and keypoint_cross_attn
+            and lite_refpoint_refine
+            and bbox_reparam
+        ):
+            raise ValueError(
+                "keypoint_part_regions needs keypoint_decoder='grouppose' with keypoint_cross_attn=True, "
+                "lite_refpoint_refine=True and bbox_reparam=True"
+            )
+        if part_regions and keypoint_part_branch:
+            raise ValueError("keypoint_part_regions cannot be combined with keypoint_part_branch")
+        if part_regions and num_decoder_layers < 2:
+            raise ValueError("keypoint_part_regions needs at least 2 decoder layers")
+        self.keypoint_part_regions = part_regions
 
         decoder_layer = TransformerDecoderLayer(
             d_model,
@@ -316,6 +398,8 @@ class Transformer(nn.Module):
             inter_instance_kp_attn=inter_instance_kp_attn,
             keypoint_decoder=keypoint_decoder,
             detrpose_across_topk=detrpose_across_topk,
+            keypoint_part_branch=keypoint_part_branch,
+            keypoint_part_anchor=bool(part_anchors),
         )
         assert decoder_norm_type in ["LN", "Identity"]
         norm_ctors: dict[str, Callable[[int], nn.Module]] = {
@@ -336,6 +420,9 @@ class Transformer(nn.Module):
             num_keypoints_per_class=self.num_keypoints_per_class,
             grouppose_keypoint_dim_downscale=grouppose_keypoint_dim_downscale,
             keypoint_decoder=keypoint_decoder,
+            keypoint_part_branch=keypoint_part_branch,
+            keypoint_part_anchors=part_anchors,
+            keypoint_part_regions=part_regions,
         )
 
         self.two_stage = two_stage
@@ -356,8 +443,18 @@ class Transformer(nn.Module):
                     self.enc_out_keypoint_embed = nn.ModuleList(
                         [MLP(keypoint_dim, d_model, keypoint_dim, 2) for _ in range(group_detr)]
                     )
+                    if keypoint_part_branch:
+                        self.part_keypoint_query_initializer = ConditionalQueryInitializer(
+                            d_model, total_keypoints, out_dim=keypoint_dim
+                        )
 
         self._reset_parameters()
+        # The xavier pass above also re-drew the part-box positional head's last layer; its start is zero.
+        for head_name in ("part_anchor_pos_head", "part_region_pos_head"):
+            pos_head = getattr(self.decoder, head_name, None)
+            if pos_head is not None:
+                nn.init.zeros_(cast(nn.Linear, pos_head.layers[-1]).weight)
+                nn.init.zeros_(cast(nn.Linear, pos_head.layers[-1]).bias)
 
         # Built after ``_reset_parameters`` so the original DETRPose initialisation (zero-init heads, Gate, LQE,
         # deformable offsets) is not overwritten by the generic xavier pass.
@@ -403,6 +500,43 @@ class Transformer(nn.Module):
         self.group_detr = group_detr
         self.num_feature_levels = num_feature_levels
         self.bbox_reparam = bbox_reparam
+        # Part units: the query a unit's tokens read in place of a person query. Its name starts with ``part_unit``:
+        # trained with the part branch, and allowed to be absent from a checkpoint (``load_pretrain_weights``).
+        self.part_unit_no_person: nn.Parameter | None = None
+        # Block tuning (LWDETR ``keypoint_part_branch_tune_blocks``): True = the frozen decoder and the first stage
+        # read the projectors' maps detached and only the part branch reads them with gradient, so the part branch's
+        # loss is the only one that reaches the encoder. Values are unchanged.
+        self.part_branch_isolate_grad = False
+        if keypoint_part_anchor_units:
+            self.part_unit_no_person = nn.Parameter(torch.empty(d_model).normal_(std=0.02))
+        # Part fine map (needs part anchors): the part branch reads a stride-8 or stride-4 map built beside the
+        # frozen backbone, in place of the frozen model's map (see ``rfdetr.models.part_fine_map``). Built after
+        # ``_reset_parameters``, which would overwrite its start state. 0 = off.
+        self.part_fine_map: PartFineMap | None = None
+        if keypoint_part_fine_stride:
+            if not part_anchors:
+                raise ValueError("keypoint_part_fine_stride needs keypoint_part_anchors")
+            if num_feature_levels != 1:
+                raise ValueError("keypoint_part_fine_stride needs a single feature level (num_feature_levels=1)")
+            self.part_fine_map = PartFineMap(d_model, int(keypoint_part_fine_stride))
+        # Keypoint fine map (``keypoint_fine_stride``, 8 or 4; 0 = off): every keypoint token of the GroupPose keypoint
+        # blocks reads this map in place of the projector's, and so does the part branch when there is one (people
+        # and part units). Same module as the part fine map, here trained with the whole model; its name does not
+        # start with ``part_``, so it is no part-branch weight.
+        self.kp_fine_map: PartFineMap | None = None
+        if keypoint_fine_stride:
+            if not (use_grouppose_keypoints and keypoint_decoder == "grouppose" and keypoint_cross_attn):
+                raise ValueError("keypoint_fine_stride needs the GroupPose keypoint decoder with keypoint_cross_attn")
+            if keypoint_part_fine_stride:
+                raise ValueError(
+                    "keypoint_fine_stride cannot be combined with keypoint_part_fine_stride: with keypoint_fine_stride "
+                    "the part branch reads the keypoint fine map"
+                )
+            if not lite_refpoint_refine:
+                raise ValueError("keypoint_fine_stride needs lite_refpoint_refine=True")
+            if num_feature_levels != 1:
+                raise ValueError("keypoint_fine_stride needs a single feature level (num_feature_levels=1)")
+            self.kp_fine_map = PartFineMap(d_model, int(keypoint_fine_stride), guided=bool(keypoint_fine_guided))
 
         self._export = False
         self._cuda_graph_spatial_shapes: dict[tuple[torch.device, tuple[tuple[int, int], ...]], Tensor] | None = None
@@ -528,6 +662,79 @@ class Transformer(nn.Module):
         groups = state["groups"]
         box_tgt = output.reshape(bs * groups, total // groups, dim)  # batch-major groups, as the pose tokens
         return self.pose_stream.step(state, layer_id, box_tgt).reshape(bs, total, dim)
+
+    def _spatial_shapes(self, srcs: Sequence[Tensor], spatial_shapes_hw: list[tuple[int, int]]) -> Tensor:
+        """Per-level ``(H, W)`` of ``srcs`` as a ``[L, 2]`` long tensor, in the form the execution mode needs.
+
+        See the comment at the call in ``forward`` for why each mode has its own form.
+        """
+        if self._cuda_graph_spatial_shapes is not None:
+            spatial_key = (srcs[0].device, tuple(spatial_shapes_hw))
+            spatial_shapes = self._cuda_graph_spatial_shapes.get(spatial_key)
+            if spatial_shapes is None:
+                spatial_shapes = torch.as_tensor(spatial_shapes_hw, device=srcs[0].device, dtype=torch.long)
+                self._cuda_graph_spatial_shapes[spatial_key] = spatial_shapes
+            return spatial_shapes
+        # Export must precede compile: non-strict export sets both flags; compile alone does not set is_exporting().
+        if getattr(torch.compiler, "is_exporting", _tracer_absent)():
+            return torch.as_tensor(spatial_shapes_hw, device=srcs[0].device, dtype=torch.long)
+        if is_compiling():
+            return torch.stack(
+                [
+                    torch.stack([torch.scalar_tensor(size, dtype=torch.long, device=srcs[0].device) for size in hw])
+                    for hw in spatial_shapes_hw
+                ]
+            )
+        return torch.stack([torch._shape_as_tensor(src)[2:4] for src in srcs]).to(
+            device=srcs[0].device, dtype=torch.long
+        )
+
+    def _fine_memory(
+        self,
+        fine_map: PartFineMap | None,
+        srcs: Sequence[Tensor],
+        cross_attn_srcs: Sequence[Tensor] | None,
+        part_image: Tensor | None,
+        part_image_mask: Tensor | None,
+        padded: bool,
+        extra: Tensor | None = None,
+    ) -> PartMemory | None:
+        """What is read in place of the projector's map with ``fine_map``; ``None`` without a fine map.
+
+        ``fine_map`` is the part fine map (read by the part branch) or the keypoint fine map (read by every keypoint
+        token). The semantic input is the map the keypoint blocks read: the second projector's when there is one,
+        else the decoder's. ``padded`` says whether the batch has padding masks (False in export).
+        """
+        if fine_map is None:
+            return None
+        if part_image is None:
+            raise ValueError("fine map: the transformer needs the input images (part_image)")
+        semantic = cross_attn_srcs[0] if cross_attn_srcs is not None else srcs[0]
+        fine = fine_map(part_image, getattr(semantic, "tensors", semantic))
+        _, _, height, width = fine.shape
+        if extra is not None:
+            # Part tokens (LWDETR ``keypoint_part_tokens``): features of whole tiles from the top left corner, so at
+            # most the fine map's size; zero outside the kept tiles.
+            fine = fine + F.pad(extra.to(fine.dtype), (0, width - extra.shape[-1], 0, height - extra.shape[-2]))
+        spatial_shapes_hw = [(height, width)]
+        spatial_shapes = self._spatial_shapes([fine], spatial_shapes_hw)
+        key_padding_mask: Tensor | None = None
+        valid_ratios: Tensor | None = None
+        if padded:
+            if part_image_mask is None:
+                raise ValueError("fine map: padded batches need the images' mask (part_image_mask)")
+            # The backbone's rule for a feature map's mask: nearest resize of the image mask.
+            mask = F.interpolate(part_image_mask[None].float(), size=(height, width)).to(torch.bool)[0]
+            key_padding_mask = mask.flatten(1)
+            valid_ratios = self.get_valid_ratio(mask)[:, None].to(fine.dtype)
+        return PartMemory(
+            memory=fine.flatten(2).transpose(1, 2).contiguous(),
+            spatial_shapes=spatial_shapes,
+            spatial_shapes_hw=spatial_shapes_hw,
+            level_start_index=spatial_shapes.new_zeros((1,)),
+            key_padding_mask=key_padding_mask,
+            valid_ratios=valid_ratios,
+        )
 
     def get_valid_ratio(self, mask: Tensor) -> Tensor:
         _, height, width = mask.shape
@@ -767,6 +974,10 @@ class Transformer(nn.Module):
         cross_attn_srcs: Sequence[Tensor] | None = None,
         targets: list[dict[str, Tensor]] | None = None,
         image_size: tuple[int, int] | None = None,
+        part_unit_boxes: Sequence[Tensor | None] | None = None,
+        part_image: Tensor | None = None,
+        part_image_mask: Tensor | None = None,
+        kp_fine_extra: Tensor | None = None,
     ) -> tuple[Any, ...]:
         """Flatten the multi-scale features, run the two-stage query selection, then the decoder.
 
@@ -779,10 +990,18 @@ class Transformer(nn.Module):
             cross_attn_srcs: Optional separate feature maps for decoder cross-attention.
             targets: Training targets; ``detrpose_v2`` uses them for pose denoising (CDN).
             image_size: Input ``(H, W)`` in pixels (``detrpose_v2`` CDN noise scale).
+            part_unit_boxes: Part units (training, ``keypoint_part_anchor_units``): per part, ``[B, M, 4]`` boxes or
+                ``None`` (see ``rfdetr.models.part_units.PartUnits.boxes``).
+            part_image: Fine map (``keypoint_part_fine_stride`` or ``keypoint_fine_stride``): the input images
+                ``(bs, 3, H, W)``.
+            part_image_mask: Fine map: the images' padding mask ``(bs, H, W)``; ``None`` when ``masks`` is.
+            kp_fine_extra: Part tokens: ``(bs, C, h, w)`` features added to the keypoint fine map, or ``None``.
 
         Returns:
             ``(hs, references, memory_ts, boxes_ts)``, followed by ``(keypoint_hs, enc_kp_predictions,
             keypoint_memory_ts)`` when grouped-pose keypoints are enabled, and always ending with ``cls_ts``.
+            With ``keypoint_part_anchor_units`` the entry before ``cls_ts`` is the part units' tokens: per part,
+            ``[L, B, M, K_part, C]`` or ``None``; ``None`` instead of the list when no boxes were given.
             The two-stage entries are ``None`` when ``two_stage`` is off; ``hs``/``references`` are ``None``
             without a decoder.
         """
@@ -846,26 +1065,7 @@ class Transformer(nn.Module):
         # on 2.2); is_exporting() is absent below 2.7, so its probe is always False there and a strict
         # torch.export reports is_compiling() instead, taking the stacked-0-d branch for the same values —
         # is_exporting() implies is_compiling(), not the reverse.
-        if self._cuda_graph_spatial_shapes is not None:
-            spatial_key = (srcs[0].device, tuple(spatial_shapes_hw))
-            spatial_shapes = self._cuda_graph_spatial_shapes.get(spatial_key)
-            if spatial_shapes is None:
-                spatial_shapes = torch.as_tensor(spatial_shapes_hw, device=srcs[0].device, dtype=torch.long)
-                self._cuda_graph_spatial_shapes[spatial_key] = spatial_shapes
-        # Export must precede compile: non-strict export sets both flags; compile alone does not set is_exporting().
-        elif getattr(torch.compiler, "is_exporting", _tracer_absent)():
-            spatial_shapes = torch.as_tensor(spatial_shapes_hw, device=srcs[0].device, dtype=torch.long)
-        elif is_compiling():
-            spatial_shapes = torch.stack(
-                [
-                    torch.stack([torch.scalar_tensor(size, dtype=torch.long, device=srcs[0].device) for size in hw])
-                    for hw in spatial_shapes_hw
-                ]
-            )
-        else:
-            spatial_shapes = torch.stack([torch._shape_as_tensor(src)[2:4] for src in srcs]).to(
-                device=srcs[0].device, dtype=torch.long
-            )
+        spatial_shapes = self._spatial_shapes(srcs, spatial_shapes_hw)
         level_start_index = torch.cat((spatial_shapes.new_zeros((1,)), spatial_shapes.prod(1).cumsum(0)[:-1]))
 
         # Flatten optional dual-projector features for keypoint-specific cross-attention.
@@ -882,6 +1082,16 @@ class Transformer(nn.Module):
                 ca_flatten.append(tensor.flatten(2).transpose(1, 2))
             # The dual-projector path uses the same MultiScaleProjector layout as memory above.
             cross_attn_memory = ca_flatten[0].contiguous() if len(ca_flatten) == 1 else torch.cat(ca_flatten, 1)
+
+        # Block tuning: the first stage and the frozen decoder read the maps detached; the part branch gets the same
+        # maps with gradient (``part_grad_memory``), so its loss is the only one that reaches the encoder.
+        grad_maps: tuple[Tensor, Tensor | None] | None = None
+        if self.part_branch_isolate_grad:
+            if self.part_fine_map is not None or self.kp_fine_map is not None:
+                raise ValueError("block tuning needs the part branch to read the projectors' maps, not a fine map")
+            grad_maps = (memory, cross_attn_memory)
+            memory = memory.detach()
+            cross_attn_memory = cross_attn_memory.detach() if cross_attn_memory is not None else None
 
         cls_ts = None
         if self.two_stage:
@@ -1066,6 +1276,8 @@ class Transformer(nn.Module):
                 if not hasattr(self, "keypoint_query_initializer"):
                     raise ValueError("use_grouppose_keypoints=True requires keypoint initializers")
                 tgt_keypoints = self.keypoint_query_initializer(tgt)
+                if self.keypoint_part_branch:
+                    tgt_keypoints = torch.cat([tgt_keypoints, self.part_keypoint_query_initializer(tgt)], dim=2)
 
             # Route memories: kp_only mode keeps main features for detection and
             # second projector memory for keypoint cross-attention.
@@ -1075,7 +1287,34 @@ class Transformer(nn.Module):
             else:
                 decoder_memory = cross_attn_memory if cross_attn_memory is not None else memory
                 kp_cross_attn_memory = None
+            # The same routing for the maps with gradient (block tuning).
+            part_grad_memory: tuple[Tensor, Tensor | None] | None = None
+            if grad_maps is not None:
+                if self.dual_projector_kp_only and grad_maps[1] is not None:
+                    part_grad_memory = grad_maps
+                else:
+                    part_grad_memory = (grad_maps[1] if grad_maps[1] is not None else grad_maps[0], None)
 
+            # Part units: the "no person" query and the branch's initial tokens for it ([K, C]).
+            run_part_units = part_unit_boxes is not None and self.part_unit_no_person is not None
+            part_unit_queries = None
+            if run_part_units:
+                assert self.part_unit_no_person is not None
+                # Part regions have no branch: a unit's tokens start as a person's keypoint tokens do.
+                unit_initializer = (
+                    self.keypoint_query_initializer if self.keypoint_part_regions
+                    else self.part_keypoint_query_initializer
+                )
+                part_unit_queries = (self.part_unit_no_person, unit_initializer(self.part_unit_no_person))
+            part_memory = self._fine_memory(
+                self.part_fine_map, srcs, cross_attn_srcs, part_image, part_image_mask, masks is not None
+            )
+            kp_memory = self._fine_memory(
+                self.kp_fine_map, srcs, cross_attn_srcs, part_image, part_image_mask, masks is not None, kp_fine_extra
+            )
+            if kp_memory is not None and self.keypoint_part_branch:
+                # Keypoint fine map with a part branch: the branch (people and part units) reads the same map.
+                part_memory = kp_memory
             decoder_outputs = self.decoder(
                 tgt,
                 decoder_memory,
@@ -1089,6 +1328,11 @@ class Transformer(nn.Module):
                 tgt_keypoints=tgt_keypoints,
                 init_kp_ref_xy=init_kp_ref_xy,
                 kp_cross_attn_memory=kp_cross_attn_memory,
+                part_unit_boxes=part_unit_boxes if run_part_units else None,
+                part_unit_queries=part_unit_queries,
+                part_memory=part_memory,
+                kp_memory=kp_memory,
+                part_grad_memory=part_grad_memory,
                 pose_step=(
                     (lambda layer_id, output: self._pose_step(pose_state, layer_id, output))
                     if pose_state is not None
@@ -1112,11 +1356,16 @@ class Transformer(nn.Module):
                 )
                 pose_outputs["groups"] = group_detr
 
+            part_unit_tokens = decoder_outputs[-1] if run_part_units else None
             kp_ref_offsets = None
+            kp_region_frames = None
             if self.use_grouppose_keypoints and len(decoder_outputs) > 2:
                 hs, references, keypoint_hs = decoder_outputs[:3]
                 if self.keypoint_decoder == "detrpose":
                     kp_ref_offsets = decoder_outputs[3]
+                elif self.keypoint_part_regions:
+                    # Part regions: the box every keypoint token of a layer read, relative to its person box.
+                    kp_region_frames = decoder_outputs[3]
             else:
                 hs, references = decoder_outputs[:2]
                 keypoint_hs = None
@@ -1143,12 +1392,19 @@ class Transformer(nn.Module):
                         [c[:, :, :original_num_queries_per_group] for c in kp_ref_offsets.split(n_with_reg, dim=2)],
                         dim=2,
                     )
+                if kp_region_frames is not None:
+                    kp_region_frames = torch.cat(
+                        [c[:, :, :original_num_queries_per_group] for c in kp_region_frames.split(n_with_reg, dim=2)],
+                        dim=2,
+                    )
         else:
             assert self.two_stage, "if not using decoder, two_stage must be True"
             hs = None
             references = None
             keypoint_hs = None
             kp_ref_offsets = None
+            kp_region_frames = None
+            part_unit_tokens = None
 
         return_values = [hs, references]
         if self.two_stage:
@@ -1171,12 +1427,33 @@ class Transformer(nn.Module):
                 # Per-layer box-relative keypoint reference offsets ``[L, B, N, K, 2]`` (detached); LWDETR adds them to
                 # the keypoint head's xy delta. Kept directly before ``cls_ts`` so existing slices stay valid.
                 return_values.append(kp_ref_offsets)
+            if self.keypoint_part_regions:
+                # Part regions: per layer, the box every keypoint token read, relative to its person box
+                # (``[L, B, N, K, 4]``, export: the last layer's ``[B, N, K, 4]``). Index 7; LWDETR decodes the part
+                # keypoints of the layers after the first inside these boxes.
+                return_values.append(kp_region_frames)
+            if self.keypoint_part_anchor_units:
+                # Part units' tokens (None outside training). Directly before ``cls_ts``: LWDETR reads ``[-2]``.
+                return_values.append(part_unit_tokens)
 
         # Always last: callers that need it grab it by position ([-1] or an explicit slice), so this
         # append must never move without updating every unpacking site (LWDETR.forward, forward_export).
         return_values.append(cls_ts)
 
         return tuple(return_values)
+
+
+    def sync_part_branch(self) -> None:
+        """Copy the original keypoint path's weights into the part branch (its starting point)."""
+        if not self.keypoint_part_branch:
+            return
+        self.part_keypoint_query_initializer.load_state_dict(self.keypoint_query_initializer.state_dict())
+        decoder = self.decoder
+        assert decoder.keypoint_pos_embed is not None and decoder.part_keypoint_pos_embed is not None
+        with torch.no_grad():
+            decoder.part_keypoint_pos_embed.copy_(decoder.keypoint_pos_embed)
+        for layer in decoder.layers:
+            cast(TransformerDecoderLayer, layer).sync_part_branch()
 
 
 class TransformerDecoder(nn.Module):
@@ -1195,6 +1472,9 @@ class TransformerDecoder(nn.Module):
         num_keypoints_per_class: list[int] | None = None,
         grouppose_keypoint_dim_downscale: int = 1,
         keypoint_decoder: str = "grouppose",
+        keypoint_part_branch: bool = False,
+        keypoint_part_anchors: Sequence[Sequence[int]] | None = None,
+        keypoint_part_regions: Sequence[Sequence[int]] | None = None,
     ) -> None:
         super().__init__()
         self.layers = _get_clones(decoder_layer, num_layers)
@@ -1219,6 +1499,66 @@ class TransformerDecoder(nn.Module):
             kp_dim = d_model // grouppose_keypoint_dim_downscale
             self.keypoint_pos_embed = nn.Parameter(torch.randn(sum(num_keypoints_per_class), kp_dim))
             self._create_keypoint_class_mask()
+        self.part_keypoint_pos_embed: nn.Parameter | None = None
+        if keypoint_part_branch and self.keypoint_pos_embed is not None:
+            self.part_keypoint_pos_embed = nn.Parameter(self.keypoint_pos_embed.detach().clone())
+        # Part anchors: the parts as [start, end) keypoint ranges, and the positional query of a part box (sine of the
+        # box -> MLP, as ``ref_point_head`` does for the person box; DAB-DETR). Its last layer starts at zero, so an
+        # untrained anchor adds nothing to the branch's positional queries.
+        self.part_anchor_groups: list[tuple[int, int]] = []
+        self.part_anchor_pos_head: MLP | None = None
+        if keypoint_part_anchors:
+            if self.part_keypoint_pos_embed is None or not num_keypoints_per_class:
+                raise ValueError("keypoint_part_anchors needs keypoint_part_branch")
+            total_keypoints = sum(num_keypoints_per_class)
+            groups = sorted((int(start), int(end)) for start, end in keypoint_part_anchors)
+            previous_end = 0
+            for start, end in groups:
+                if not previous_end <= start < end <= total_keypoints:
+                    raise ValueError(f"keypoint_part_anchors: ranges must be disjoint [start, end) in [0, {total_keypoints}]")
+                previous_end = end
+            self.part_anchor_groups = groups
+            self.part_anchor_pos_head = MLP(2 * d_model, d_model, d_model // grouppose_keypoint_dim_downscale, 2)
+            nn.init.zeros_(cast(nn.Linear, self.part_anchor_pos_head.layers[-1]).weight)
+            nn.init.zeros_(cast(nn.Linear, self.part_anchor_pos_head.layers[-1]).bias)
+            # Keypoint -> index of its part; keypoints outside every part point at an extra all-zero slot.
+            group_index = torch.full((total_keypoints,), len(groups), dtype=torch.long)
+            for index, (start, end) in enumerate(groups):
+                group_index[start:end] = index
+            self._part_anchor_group_index: Tensor
+            self.register_buffer("_part_anchor_group_index", group_index, persistent=False)
+        # Part regions: the parts as [start, end) keypoint ranges and the positional query of a part box, built as
+        # for part anchors (sine of the box -> MLP, last layer zero: an untrained region adds nothing to the tokens'
+        # positional queries).
+        self.part_region_groups: list[tuple[int, int]] = []
+        self.part_region_pos_head: MLP | None = None
+        if keypoint_part_regions:
+            if self.keypoint_pos_embed is None or not num_keypoints_per_class or keypoint_part_branch:
+                raise ValueError("keypoint_part_regions needs the GroupPose keypoint tokens and no part branch")
+            total_keypoints = sum(num_keypoints_per_class)
+            groups = sorted((int(start), int(end)) for start, end in keypoint_part_regions)
+            previous_end = 0
+            for start, end in groups:
+                if not previous_end <= start < end <= total_keypoints:
+                    raise ValueError(
+                        f"keypoint_part_regions: ranges must be disjoint [start, end) in [0, {total_keypoints}]"
+                    )
+                previous_end = end
+            self.part_region_groups = groups
+            self.part_region_pos_head = MLP(2 * d_model, d_model, d_model // grouppose_keypoint_dim_downscale, 2)
+            nn.init.zeros_(cast(nn.Linear, self.part_region_pos_head.layers[-1]).weight)
+            nn.init.zeros_(cast(nn.Linear, self.part_region_pos_head.layers[-1]).bias)
+            # Keypoint -> index of its part; keypoints outside every part point at an extra all-zero slot.
+            region_index = torch.full((total_keypoints,), len(groups), dtype=torch.long)
+            for index, (start, end) in enumerate(groups):
+                region_index[start:end] = index
+            self._part_region_group_index: Tensor
+            self.register_buffer("_part_region_group_index", region_index, persistent=False)
+            # Per part, how far a token's read moves from the person box to its part box (0 = the person box, the
+            # model without part regions; 1 = the part box), clamped to [0, 1]. Starts at 0: the model starts as the
+            # one it is loaded from; the read moves to the part box as training finds it helps (its gradient comes
+            # through the read positions of the deformable attention).
+            self.part_region_mix = nn.Parameter(torch.zeros(len(groups)))
         self.kp_ref_point_head: MLP | None = None
         if enable_keypoint_processing and keypoint_decoder == "detrpose":
             # Sine(xy) of each keypoint / pose-centre reference -> positional query, as in DETRPose.
@@ -1303,6 +1643,316 @@ class TransformerDecoder(nn.Module):
             new_refpoints_unsigmoid = refpoints_unsigmoid + new_refpoints_delta
         return new_refpoints_unsigmoid
 
+    def _part_region_references(
+        self, keypoint_tgt: Tensor, person_boxes: Tensor, ratios: Tensor | None
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Part regions: where the keypoint tokens of the next layer read, from this layer's keypoints.
+
+        The keypoint head decodes ``keypoint_tgt`` (as ``LWDETR._decode_keypoint_delta``); every part gets the tight
+        box around its own keypoints (``part_anchor_boxes``, detached). A token of a part reads the feature map
+        around that box and gets it as an added positional query; every other token keeps the person box and gets
+        no added query.
+
+        Args:
+            keypoint_tgt: ``[B, N, K, C]`` keypoint tokens after a decoder layer.
+            person_boxes: ``[B, N, 4]`` person reference boxes (cx, cy, w, h).
+            ratios: ``[B, L, 4]`` valid ratios of the map the keypoint tokens read (x, y, x, y per level), or
+                ``None`` without padding (export).
+
+        Returns:
+            ``(token_reference, region_pos, frames)``: ``[B, N * K, L, 4]`` reference boxes (``L = 1`` without
+            ``ratios``), ``[B, N, K, C]`` positional queries to add (zero outside the parts), and ``[B, N, K, 4]``
+            the same boxes relative to the person box (centre offset / person size, size / person size; 0, 0, 1, 1
+            outside the parts): the frame LWDETR decodes the next layer's part keypoints in.
+        """
+        if self._keypoint_head is None or self.part_region_pos_head is None:
+            raise ValueError("keypoint_part_regions requires LWDETR to inject the keypoint head")
+        bs, num_queries, num_kp, kp_dim = keypoint_tgt.shape
+        delta_xy = self._keypoint_head(keypoint_tgt)[..., :2]
+        if self._export:
+            # Flattened ``(..., K * 2)`` layout, as ``_part_anchor_pass``.
+            keypoints_xy = (
+                delta_xy.flatten(-2) * person_boxes[..., 2:].repeat(1, 1, num_kp)
+                + person_boxes[..., :2].repeat(1, 1, num_kp)
+            ).view(delta_xy.shape)
+        else:
+            delta_xy = torch.nan_to_num(delta_xy, nan=0.0, posinf=0.0, neginf=0.0)
+            keypoints_xy = delta_xy * person_boxes[..., None, 2:] + person_boxes[..., None, :2]
+        token_boxes = part_anchor_boxes(keypoints_xy, person_boxes, self.part_region_groups)  # [B, N, K, 4]
+        # Full-rank ``repeat`` (as ``part_anchor_boxes``): every operand below has the tokens' shape.
+        person = person_boxes.unsqueeze(-2).repeat(1, 1, num_kp, 1).to(token_boxes.dtype)
+        person_wh = person[..., 2:].clamp(min=1e-6)
+        frames = torch.cat(
+            [(token_boxes[..., :2] - person[..., :2]) / person_wh, token_boxes[..., 2:] / person_wh], dim=-1
+        ).detach()
+        # Outside the parts the frame is the person box itself (0, 0, 1, 1), also for a zero-size person box (a
+        # two-stage proposal from the padding is all zeros with bbox_reparam), where size / size would give 0.
+        in_part = self._part_region_group_index < len(self.part_region_groups)  # [K]
+        frames = torch.where(
+            in_part[:, None].expand_as(frames), frames, frames.new_tensor([0.0, 0.0, 1.0, 1.0]).expand_as(frames)
+        )
+        # Where the tokens read: from the person box towards the part box by the part's ``part_region_mix``.
+        mix = self.part_region_mix.clamp(0.0, 1.0).to(token_boxes.dtype)
+        mix = torch.cat([mix, mix.new_zeros(1)])[self._part_region_group_index]  # [K]
+        token_boxes = person + mix[:, None] * (token_boxes - person)
+        group_boxes = token_boxes[:, :, [start for start, _ in self.part_region_groups]]  # [B, N, G, 4]
+        if ratios is None:
+            token_reference = token_boxes[:, :, :, None, :]
+        else:
+            token_reference = token_boxes[:, :, :, None, :] * ratios[:, None, None]
+            group_boxes = group_boxes * ratios[:, None, None, 0]
+        token_reference = token_reference.reshape(bs, num_queries * num_kp, -1, 4)
+        num_groups = group_boxes.shape[2]
+        group_pos = self.part_region_pos_head(
+            gen_sineembed_for_position(group_boxes.reshape(bs, num_queries * num_groups, 4), self.d_model // 2)
+        ).reshape(bs, num_queries, num_groups, kp_dim)
+        group_pos = torch.cat([group_pos, group_pos.new_zeros(bs, num_queries, 1, kp_dim)], dim=2)
+        return token_reference, group_pos[:, :, self._part_region_group_index], frames
+
+    def _part_region_unit_pass(
+        self,
+        unit_boxes: Sequence[Tensor | None],
+        no_person: Tensor,
+        unit_tokens: Tensor,
+        valid_ratios: Tensor | None,
+        memory: Tensor,
+        kp_cross_attn_memory: Tensor | None,
+        spatial_shapes: Tensor | None,
+        spatial_shapes_hw: list[tuple[int, int]] | None,
+        level_start_index: Tensor | None,
+        memory_key_padding_mask: Tensor | None,
+    ) -> list[Tensor | None]:
+        """Part regions on part units: the decoder's own keypoint blocks on given part boxes, without a person.
+
+        A unit of a part holds that part's keypoint tokens only. In every layer they read the feature map around
+        the unit's box with this layer's keypoint block (the weights a person's tokens use) and read ``no_person``
+        where a person's tokens read the person query. From the second layer on they get the box as positional
+        query, as a person's part tokens do. Units do not interact with each other or with the person queries.
+
+        Args:
+            unit_boxes: Per part (``part_region_groups`` order), ``[B, M, 4]`` (cx, cy, w, h) boxes or ``None``.
+            no_person: ``[D]`` learned query in place of the person query.
+            unit_tokens: ``[K, C]`` initial keypoint tokens of a unit (all keypoints; a unit uses its part's).
+
+        Returns:
+            Per part, the tokens of every layer ``[L, B, M, K_part, C]``, or ``None`` where no boxes were given.
+        """
+        if self.part_region_pos_head is None or self.keypoint_pos_embed is None or valid_ratios is None:
+            raise ValueError("part units need keypoint_part_regions and valid_ratios (not available in export)")
+        if len(unit_boxes) != len(self.part_region_groups):
+            raise ValueError(f"part units: {len(unit_boxes)} box sets for {len(self.part_region_groups)} parts")
+        ratios = torch.cat([valid_ratios, valid_ratios], -1)  # [B, L, 4]
+        num_levels = ratios.shape[1]
+        outputs: list[Tensor | None] = []
+        for (start, end), boxes in zip(self.part_region_groups, unit_boxes):
+            if boxes is None:
+                outputs.append(None)
+                continue
+            bs, num_units, _ = boxes.shape
+            num_kp = end - start
+            reference = boxes.to(ratios.dtype)[:, :, None, :] * ratios[:, None]  # [B, M, L, 4]
+            sine = gen_sineembed_for_position(reference[:, :, 0, :], self.d_model // 2)
+            query_pos = self.ref_point_head(sine)  # [B, M, D]
+            base_pos = self.keypoint_pos_embed[start:end].expand(bs, num_units, num_kp, -1)
+            region_pos = base_pos + self.part_region_pos_head(sine)[:, :, None, :].to(base_pos.dtype)
+            token_reference = (
+                reference[:, :, None].expand(bs, num_units, num_kp, num_levels, 4).reshape(bs, -1, num_levels, 4)
+            )
+            tokens = unit_tokens[start:end].expand(bs, num_units, num_kp, -1)
+            person = no_person.expand(bs, num_units, -1)
+            class_mask = self.keypoint_class_mask
+            if class_mask is not None:
+                index = torch.cat(
+                    [class_mask.new_zeros(1, dtype=torch.long),
+                     torch.arange(1 + start, 1 + end, device=class_mask.device)]
+                )
+                class_mask = class_mask[index][:, index]
+            layer_tokens = []
+            for layer_id, module in enumerate(self.layers):
+                layer = cast(TransformerDecoderLayer, module)
+                tokens = layer._grouppose_keypoint_block(
+                    layer,
+                    person,
+                    query_pos,
+                    tokens,
+                    region_pos if layer_id > 0 else base_pos,
+                    class_mask,
+                    token_reference,  # unused by the block once ``kp_token_reference`` is given
+                    memory,
+                    kp_cross_attn_memory,
+                    spatial_shapes,
+                    spatial_shapes_hw,
+                    level_start_index,
+                    memory_key_padding_mask,
+                    False,
+                    kp_token_reference=token_reference,
+                )[1]
+                layer_tokens.append(tokens)
+            outputs.append(torch.stack(layer_tokens))
+        return outputs
+
+    def _part_anchor_pass(
+        self,
+        part_keypoint_tgt: Tensor,
+        base_keypoint_tgt: Tensor,
+        person_queries: list[Tensor],
+        query_pos: Tensor,
+        person_boxes: Tensor,
+        valid_ratios: Tensor | None,
+        memory: Tensor,
+        kp_cross_attn_memory: Tensor | None,
+        spatial_shapes: Tensor | None,
+        spatial_shapes_hw: list[tuple[int, int]] | None,
+        level_start_index: Tensor | None,
+        memory_key_padding_mask: Tensor | None,
+    ) -> list[Tensor]:
+        """Run the part branch of every layer, anchored at the part boxes of the original model's keypoints.
+
+        The original decoder has finished: ``base_keypoint_tgt`` are its last-layer keypoint tokens. Its keypoints
+        give one box per part (``part_anchor_boxes``). Each branch token then reads the feature map around its part's
+        box instead of the person box, and gets that box as an added positional query. Layer ``i`` of the branch reads
+        the same person queries as layer ``i`` of the original keypoint block did (``person_queries[i]``).
+
+        Args:
+            part_keypoint_tgt: ``[B, N, K, C]`` initial branch tokens.
+            base_keypoint_tgt: ``[B, N, K, C]`` last-layer original tokens.
+            person_queries: per layer, ``[B, N, D]`` person queries before the keypoint block's write-back.
+            query_pos: ``[B, N, D]`` positional queries of the person boxes.
+            person_boxes: ``[B, N, 4]`` person reference boxes (cx, cy, w, h).
+
+        Returns:
+            Per layer, the branch tokens ``[B, N, K, C]``.
+        """
+        if self._keypoint_head is None or self.part_anchor_pos_head is None or self.part_keypoint_pos_embed is None:
+            raise ValueError("keypoint_part_anchors requires LWDETR to inject the keypoint head")
+        bs, num_queries, num_kp, kp_dim = part_keypoint_tgt.shape
+        # The original model's final keypoints: same decoding as ``LWDETR._decode_keypoint_delta``.
+        delta_xy = self._keypoint_head(base_keypoint_tgt)[..., :2]
+        if self._export:
+            # Flattened ``(..., K * 2)`` layout, as ``LWDETR.forward_export`` (onnx2tf mis-transposes the rank-4
+            # broadcast over the keypoint axis).
+            keypoints_xy = (
+                delta_xy.flatten(-2) * person_boxes[..., 2:].repeat(1, 1, num_kp)
+                + person_boxes[..., :2].repeat(1, 1, num_kp)
+            ).view(delta_xy.shape)
+        else:
+            delta_xy = torch.nan_to_num(delta_xy, nan=0.0, posinf=0.0, neginf=0.0)
+            keypoints_xy = delta_xy * person_boxes[..., None, 2:] + person_boxes[..., None, :2]
+        token_boxes = part_anchor_boxes(keypoints_xy, person_boxes, self.part_anchor_groups)  # [B, N, K, 4]
+
+        # Per-token reference boxes of the feature-map read, and the part boxes for the positional query.
+        group_boxes = token_boxes[:, :, [start for start, _ in self.part_anchor_groups]]  # [B, N, G, 4]
+        if self._export:
+            token_reference = token_boxes[:, :, :, None, :]
+        else:
+            assert valid_ratios is not None
+            ratios = torch.cat([valid_ratios, valid_ratios], -1)  # [B, L, 4]
+            token_reference = token_boxes[:, :, :, None, :] * ratios[:, None, None]
+            group_boxes = group_boxes * ratios[:, None, None, 0]
+        token_reference = token_reference.reshape(bs, num_queries * num_kp, -1, 4)
+        num_groups = group_boxes.shape[2]
+        group_pos = self.part_anchor_pos_head(
+            gen_sineembed_for_position(group_boxes.reshape(bs, num_queries * num_groups, 4), self.d_model // 2)
+        ).reshape(bs, num_queries, num_groups, kp_dim)
+        group_pos = torch.cat([group_pos, group_pos.new_zeros(bs, num_queries, 1, kp_dim)], dim=2)
+        part_pos = self.part_keypoint_pos_embed + group_pos[:, :, self._part_anchor_group_index]  # [B, N, K, C]
+
+        outputs = []
+        for layer, queries in zip(self.layers, person_queries):
+            part_keypoint_tgt = cast(TransformerDecoderLayer, layer).forward_part(
+                queries,
+                query_pos,
+                part_keypoint_tgt,
+                part_pos,
+                self.keypoint_class_mask,
+                token_reference,
+                memory,
+                kp_cross_attn_memory,
+                spatial_shapes,
+                spatial_shapes_hw,
+                level_start_index,
+                memory_key_padding_mask,
+            )
+            outputs.append(part_keypoint_tgt)
+        return outputs
+
+    def _part_unit_pass(
+        self,
+        unit_boxes: Sequence[Tensor | None],
+        no_person: Tensor,
+        unit_tokens: Tensor,
+        valid_ratios: Tensor | None,
+        memory: Tensor,
+        kp_cross_attn_memory: Tensor | None,
+        spatial_shapes: Tensor | None,
+        spatial_shapes_hw: list[tuple[int, int]] | None,
+        level_start_index: Tensor | None,
+        memory_key_padding_mask: Tensor | None,
+    ) -> list[Tensor | None]:
+        """Run the part branch on part units: given part boxes, without a person.
+
+        A unit of a part holds that part's branch tokens only. They read the feature map around the unit's box, get
+        the box as positional query (as the tokens of a detected person's part box do in ``_part_anchor_pass``), and
+        read ``no_person`` where a person's tokens read the person query. Units do not interact with each other or
+        with the person queries.
+
+        Args:
+            unit_boxes: Per part (``part_anchor_groups`` order), ``[B, M, 4]`` (cx, cy, w, h) boxes or ``None``.
+            no_person: ``[D]`` learned query in place of the person query.
+            unit_tokens: ``[K, C]`` initial branch tokens of a unit (all keypoints; a unit uses its part's).
+
+        Returns:
+            Per part, the branch tokens of every layer ``[L, B, M, K_part, C]``, or ``None`` where no boxes were given.
+        """
+        if self.part_anchor_pos_head is None or self.part_keypoint_pos_embed is None or valid_ratios is None:
+            raise ValueError("part units need keypoint_part_anchors and valid_ratios (not available in export)")
+        if len(unit_boxes) != len(self.part_anchor_groups):
+            raise ValueError(f"part units: {len(unit_boxes)} box sets for {len(self.part_anchor_groups)} parts")
+        ratios = torch.cat([valid_ratios, valid_ratios], -1)  # [B, L, 4]
+        num_levels = ratios.shape[1]
+        outputs: list[Tensor | None] = []
+        for (start, end), boxes in zip(self.part_anchor_groups, unit_boxes):
+            if boxes is None:
+                outputs.append(None)
+                continue
+            bs, num_units, _ = boxes.shape
+            num_kp = end - start
+            reference = boxes.to(ratios.dtype)[:, :, None, :] * ratios[:, None]  # [B, M, L, 4]
+            sine = gen_sineembed_for_position(reference[:, :, 0, :], self.d_model // 2)
+            query_pos = self.ref_point_head(sine)  # [B, M, D]
+            keypoint_pos = self.part_keypoint_pos_embed[start:end] + self.part_anchor_pos_head(sine)[:, :, None, :]
+            token_reference = (
+                reference[:, :, None].expand(bs, num_units, num_kp, num_levels, 4).reshape(bs, -1, num_levels, 4)
+            )
+            tokens = unit_tokens[start:end].expand(bs, num_units, num_kp, -1)
+            person = no_person.expand(bs, num_units, -1)
+            class_mask = self.keypoint_class_mask
+            if class_mask is not None:
+                index = torch.cat(
+                    [class_mask.new_zeros(1, dtype=torch.long),
+                     torch.arange(1 + start, 1 + end, device=class_mask.device)]
+                )
+                class_mask = class_mask[index][:, index]
+            layer_tokens = []
+            for layer in self.layers:
+                tokens = cast(TransformerDecoderLayer, layer).forward_part(
+                    person,
+                    query_pos,
+                    tokens,
+                    keypoint_pos,
+                    class_mask,
+                    token_reference,
+                    memory,
+                    kp_cross_attn_memory,
+                    spatial_shapes,
+                    spatial_shapes_hw,
+                    level_start_index,
+                    memory_key_padding_mask,
+                )
+                layer_tokens.append(tokens)
+            outputs.append(torch.stack(layer_tokens))
+        return outputs
+
     def forward(
         self,
         tgt: Tensor,
@@ -1323,7 +1973,12 @@ class TransformerDecoder(nn.Module):
         init_kp_ref_xy: Tensor | None = None,
         kp_cross_attn_memory: Tensor | None = None,
         pose_step: Callable[[int, Tensor], Tensor] | None = None,
-    ) -> Tensor | tuple[Tensor, ...]:
+        part_unit_boxes: Sequence[Tensor | None] | None = None,
+        part_unit_queries: tuple[Tensor, Tensor] | None = None,
+        part_memory: PartMemory | None = None,
+        kp_memory: PartMemory | None = None,
+        part_grad_memory: tuple[Tensor, Tensor | None] | None = None,
+    ) -> Tensor | tuple[Any, ...]:
         assert refpoints_unsigmoid is not None
         if pose_step is not None and self.enable_keypoint_processing:
             raise ValueError("pose_step (detrpose_v2) cannot be combined with in-layer keypoint processing")
@@ -1335,6 +1990,9 @@ class TransformerDecoder(nn.Module):
         keypoint_tgt = None
         kp_query_pos = None
         intermediate_keypoints = []
+        intermediate_region_frames: list[Tensor] = []  # part regions: per layer, the box every token read
+        part_keypoint_tgt: Tensor | None = None  # part anchors: the branch's tokens
+        part_person_queries: list[Tensor] = []  # part anchors: per layer, the person queries the branch reads
 
         if self.enable_keypoint_processing:
             assert self.lite_refpoint_refine, "Keypoint processing requires lite_refpoint_refine"
@@ -1344,8 +2002,17 @@ class TransformerDecoder(nn.Module):
                 raise ValueError("Keypoint processing is enabled but init_kp_ref_xy was not provided")
             keypoint_tgt = tgt_keypoints
             assert self.keypoint_pos_embed is not None, "keypoint_pos_embed must be initialized for keypoint processing"
+            kp_pos_embed = self.keypoint_pos_embed
+            if self.part_anchor_groups:
+                # Part anchors: the layers below run the original tokens only; the branch runs afterwards
+                # (``_part_anchor_pass``), once the original keypoints it is anchored at exist.
+                num_base_kp = keypoint_tgt.shape[2] // 2
+                part_keypoint_tgt = keypoint_tgt[:, :, num_base_kp:]
+                keypoint_tgt = keypoint_tgt[:, :, :num_base_kp]
+            elif self.part_keypoint_pos_embed is not None:  # part branch: [K original + K branch]
+                kp_pos_embed = torch.cat([kp_pos_embed, self.part_keypoint_pos_embed], dim=0)
             kp_query_pos = (
-                self.keypoint_pos_embed.unsqueeze(0)
+                kp_pos_embed.unsqueeze(0)
                 .unsqueeze(0)
                 .expand(keypoint_tgt.shape[0], keypoint_tgt.shape[1], -1, -1)
             )
@@ -1377,6 +2044,19 @@ class TransformerDecoder(nn.Module):
                 obj_center, refpoints_input, query_pos, _query_sine_embed = get_reference(refpoints_unsigmoid.sigmoid())
 
         detrpose = self.enable_keypoint_processing and self.keypoint_decoder == "detrpose"
+        # Keypoint fine map: the keypoint blocks read ``kp_memory`` with the person boxes as reference, scaled by
+        # the fine map's own valid ratios (as ``get_reference`` does for the projector's map).
+        kp_fine_reference: Tensor | None = None
+        if kp_memory is not None:
+            if not self.enable_keypoint_processing or detrpose:
+                raise ValueError("kp_memory needs the GroupPose keypoint blocks")
+            if not self.lite_refpoint_refine:
+                raise ValueError("kp_memory needs lite_refpoint_refine")
+            if self._export or kp_memory.valid_ratios is None:
+                kp_fine_reference = obj_center[:, :, None]
+            else:
+                kp_valid_ratios = kp_memory.valid_ratios
+                kp_fine_reference = obj_center[:, :, None] * torch.cat([kp_valid_ratios, kp_valid_ratios], -1)[:, None]
         kp_ref_offset = None
         intermediate_kp_ref_offsets = []
         if detrpose:
@@ -1405,6 +2085,26 @@ class TransformerDecoder(nn.Module):
                         refpoints_unsigmoid.sigmoid()
                     )
 
+            kp_token_reference: Tensor | None = None
+            kp_pos_layer = kp_query_pos
+            if self.part_region_groups and layer_id == 0 and keypoint_tgt is not None:
+                # First layer: every token reads around its person box (offset 0, size 1 relative to it).
+                unit_frame = keypoint_tgt.new_tensor([0.0, 0.0, 1.0, 1.0])
+                intermediate_region_frames.append(
+                    unit_frame.repeat(keypoint_tgt.shape[0], keypoint_tgt.shape[1], keypoint_tgt.shape[2], 1)
+                )
+            if self.part_region_groups and layer_id > 0 and keypoint_tgt is not None and kp_query_pos is not None:
+                # Part regions: the keypoints of the layer before give this layer's part boxes.
+                region_ratios: Tensor | None = None
+                read_ratios = kp_memory.valid_ratios if kp_memory is not None else valid_ratios
+                if not self._export and read_ratios is not None:
+                    region_ratios = torch.cat([read_ratios, read_ratios], -1)
+                kp_token_reference, region_pos, region_frames = self._part_region_references(
+                    keypoint_tgt, obj_center, region_ratios
+                )
+                kp_pos_layer = kp_query_pos + region_pos.to(kp_query_pos.dtype)
+                intermediate_region_frames.append(region_frames.to(keypoint_tgt.dtype))
+
             if self.enable_keypoint_processing and keypoint_tgt is not None:
                 layer_outputs = layer(
                     output,
@@ -1419,12 +2119,19 @@ class TransformerDecoder(nn.Module):
                     spatial_shapes_hw=spatial_shapes_hw,
                     level_start_index=level_start_index,
                     keypoint_tgt=keypoint_tgt,
-                    keypoint_pos=kp_query_pos_layer if detrpose else kp_query_pos,
+                    keypoint_pos=kp_query_pos_layer if detrpose else kp_pos_layer,
                     keypoint_class_mask=self.keypoint_class_mask,
                     kp_cross_attn_memory=kp_cross_attn_memory,
                     kp_reference_points=kp_reference_points,
+                    kp_fine=kp_memory,
+                    kp_fine_reference=kp_fine_reference,
+                    kp_token_reference=kp_token_reference,
                 )
-                output, keypoint_tgt = layer_outputs
+                if self.part_anchor_groups:
+                    output, keypoint_tgt, person_queries = layer_outputs
+                    part_person_queries.append(person_queries)
+                else:
+                    output, keypoint_tgt = layer_outputs
                 intermediate_keypoints.append(keypoint_tgt)
                 if detrpose:
                     assert kp_ref_offset is not None and self._keypoint_head is not None
@@ -1465,6 +2172,35 @@ class TransformerDecoder(nn.Module):
                 assert self.norm is not None
                 intermediate.append(self.norm(output))
 
+        # What the part branch reads: the frozen model's map, or its own fine map (``keypoint_part_fine_stride``).
+        # Block tuning: ``memory`` and ``kp_cross_attn_memory`` came detached; ``part_grad_memory`` holds the same two
+        # maps with gradient.
+        part_maps = (memory, kp_cross_attn_memory) if part_grad_memory is None else part_grad_memory
+        part_read: tuple[Any, ...] = (
+            valid_ratios, part_maps[0], part_maps[1], spatial_shapes, spatial_shapes_hw, level_start_index,
+            memory_key_padding_mask,
+        )
+        if part_memory is not None:
+            part_read = (
+                part_memory.valid_ratios, part_memory.memory, None, part_memory.spatial_shapes,
+                part_memory.spatial_shapes_hw, part_memory.level_start_index, part_memory.key_padding_mask,
+            )
+
+        if self.part_anchor_groups and self.enable_keypoint_processing:
+            assert part_keypoint_tgt is not None and keypoint_tgt is not None and query_pos is not None
+            part_keypoints = self._part_anchor_pass(
+                part_keypoint_tgt,
+                keypoint_tgt,
+                part_person_queries,
+                query_pos,
+                obj_center,
+                *part_read,
+            )
+            # Same layout as the plain part branch: [K original + K branch] on the keypoint axis, per layer.
+            intermediate_keypoints = [
+                torch.cat([base, part], dim=2) for base, part in zip(intermediate_keypoints, part_keypoints)
+            ]
+
         if self.norm is not None:
             output = self.norm(output)
             if self.return_intermediate:
@@ -1480,6 +2216,8 @@ class TransformerDecoder(nn.Module):
                     ref = refpoints_unsigmoid
 
                 if self.enable_keypoint_processing:
+                    if self.part_region_groups:
+                        return hs, ref, intermediate_keypoints[-1], intermediate_region_frames[-1]
                     return hs, ref, intermediate_keypoints[-1]
                 return hs, ref
 
@@ -1495,6 +2233,39 @@ class TransformerDecoder(nn.Module):
                 results.append(torch.stack(intermediate_keypoints))
                 if detrpose:
                     results.append(torch.stack(intermediate_kp_ref_offsets))
+                elif self.part_region_groups:
+                    results.append(torch.stack(intermediate_region_frames))
+            if part_unit_boxes is not None:
+                # Part units (training): always the last result when boxes were given.
+                if part_unit_queries is None or not self.enable_keypoint_processing:
+                    raise ValueError("part_unit_boxes needs part_unit_queries and the keypoint tokens")
+                if self.part_region_groups:
+                    # What a person's keypoint tokens read: the keypoint fine map, or the projector's map.
+                    unit_read: tuple[Any, ...] = (
+                        valid_ratios, memory, kp_cross_attn_memory, spatial_shapes, spatial_shapes_hw,
+                        level_start_index, memory_key_padding_mask,
+                    )
+                    if kp_memory is not None:
+                        unit_read = (
+                            kp_memory.valid_ratios, kp_memory.memory, None, kp_memory.spatial_shapes,
+                            kp_memory.spatial_shapes_hw, kp_memory.level_start_index, kp_memory.key_padding_mask,
+                        )
+                    results.append(
+                        self._part_region_unit_pass(
+                            part_unit_boxes, part_unit_queries[0], part_unit_queries[1], *unit_read
+                        )
+                    )
+                elif not self.part_anchor_groups:
+                    raise ValueError("part_unit_boxes needs keypoint_part_anchors or keypoint_part_regions")
+                else:
+                    results.append(
+                        self._part_unit_pass(
+                            part_unit_boxes,
+                            part_unit_queries[0],
+                            part_unit_queries[1],
+                            *part_read,
+                        )
+                    )
 
             return tuple(results)
 
@@ -1523,6 +2294,8 @@ class TransformerDecoderLayer(nn.Module):
         inter_instance_kp_attn: bool = False,
         keypoint_decoder: str = "grouppose",
         detrpose_across_topk: int = 100,
+        keypoint_part_branch: bool = False,
+        keypoint_part_anchor: bool = False,
     ) -> None:
         super().__init__()
         self.keypoint_decoder = keypoint_decoder
@@ -1613,7 +2386,28 @@ class TransformerDecoderLayer(nn.Module):
             self.instance_kp_layer_scale = nn.Parameter(torch.ones(1) * 1e-6)
             if keypoint_decoder == "detrpose":
                 self.kp_gate = KeypointGate(kp_dim)
+        # Part branch: its own copy of this layer's keypoint block (see ``_grouppose_keypoint_block``).
+        self.part_branch: nn.Module | None = None
+        if keypoint_part_branch:
+            if not enable_keypoint_processing or keypoint_decoder != "grouppose":
+                raise ValueError("keypoint_part_branch needs the GroupPose keypoint block")
+            self.part_branch = nn.Module()
+            for name in _PART_BRANCH_BLOCK_MODULES:
+                if hasattr(self, name):
+                    setattr(self.part_branch, name, copy.deepcopy(getattr(self, name)))
+        # Part anchors: this layer runs the original keypoint block only and hands back the person queries it read;
+        # the decoder runs the part branch afterwards (``forward_part``).
+        if keypoint_part_anchor and self.part_branch is None:
+            raise ValueError("keypoint_part_anchor needs keypoint_part_branch")
+        self.part_anchor = keypoint_part_anchor
         self._export = False
+
+    def sync_part_branch(self) -> None:
+        """Copy this layer's original keypoint-block weights into its part branch."""
+        if self.part_branch is None:
+            return
+        for name, module in self.part_branch.named_children():
+            module.load_state_dict(cast(nn.Module, getattr(self, name)).state_dict())
 
     def with_pos_embed(self, tensor: Tensor, pos: Tensor | None) -> Tensor:
         return tensor if pos is None else tensor + pos
@@ -1706,6 +2500,169 @@ class TransformerDecoderLayer(nn.Module):
         tgt = self.kp_inst_norm(tgt + self.kp_inst_dropout(self.inst_out_proj(tokens[:, :, 0])) * self.instance_kp_layer_scale)
         return tgt, tokens[:, :, 1:]
 
+    def _grouppose_keypoint_block(
+        self,
+        m: nn.Module,
+        tgt: Tensor,
+        query_pos: Tensor | None,
+        keypoint_tgt: Tensor,
+        keypoint_pos: Tensor,
+        keypoint_class_mask: Tensor | None,
+        reference_points: Tensor,
+        memory: Tensor,
+        kp_cross_attn_memory: Tensor | None,
+        spatial_shapes: Tensor | None,
+        spatial_shapes_hw: list[tuple[int, int]] | None,
+        level_start_index: Tensor | None,
+        memory_key_padding_mask: Tensor | None,
+        write_back: bool,
+        kp_token_reference: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """GroupPose keypoint block with the weights of ``m``: this layer itself, or its part branch.
+
+        Token self-attention within each person ([instance, K keypoints]), optional attention across people, the
+        read of the feature map, FFN. ``write_back=False`` (part branch) leaves ``tgt`` untouched.
+        ``kp_token_reference`` (``[B, N * K, L, 4]``, part anchors) gives every keypoint token its own reference box
+        for the read of the feature map, instead of the person box ``reference_points``.
+
+        Returns:
+            ``(tgt, keypoint_tgt)``.
+        """
+        bs, num_queries, _ = tgt.shape
+        tgt_for_kp = m.inst_in_proj(tgt)
+        tgt_for_kp_pos = m.inst_pos_in_proj(query_pos)
+
+        # ========== Begin of Keypoint-Instance Self-Attention =============
+        _, n_queries, num_kp, kp_dim = keypoint_tgt.shape
+
+        tgt_expanded = tgt_for_kp.unsqueeze(2)  # [B, N, 1, C]
+        query_expanded = torch.zeros_like(tgt_for_kp).unsqueeze(2)  # [B, N, 1, C]
+
+        combined_feat = torch.cat([tgt_expanded, keypoint_tgt], dim=2)  # [B, N, 1 + K, C]
+        combined_pos = torch.cat([query_expanded, keypoint_pos], dim=2)  # [B, N, 1 + K, C]
+
+        combined_feat = combined_feat.reshape(bs * num_queries, 1 + num_kp, kp_dim)
+        combined_pos = combined_pos.reshape(bs * num_queries, 1 + num_kp, kp_dim)
+        q = k = combined_feat + combined_pos
+        v = combined_feat
+
+        combined_out = m.kp_inst_self_attn(
+            q, k, v, attn_mask=_additive_attn_mask(keypoint_class_mask, q.dtype), need_weights=False
+        )[0]
+        combined_out = combined_out.reshape(bs, num_queries, 1 + num_kp, kp_dim)
+        tgt2 = combined_out[:, :, 0, :]
+        keypoint_tgt2 = combined_out[:, :, 1:, :]
+
+        if write_back:  # the instance slot is fed back into the box stream (never by the part branch)
+            tgt = tgt + m.kp_inst_dropout(m.inst_out_proj(tgt2)) * m.instance_kp_layer_scale
+            tgt = m.kp_inst_norm(tgt)
+        keypoint_tgt = keypoint_tgt + m.kp_dropout(keypoint_tgt2)
+        keypoint_tgt = m.kp_norm(keypoint_tgt)
+
+        # ========== End of Keypoint-Instance Self-Attention =============
+
+        # ========== Begin of Cross-Keypoint Attention =============
+        if self.inter_instance_kp_attn:
+            swapped_keypoint_tgt = keypoint_tgt.transpose(1, 2).reshape(bs * num_kp, num_queries, kp_dim)
+            swapped_keypoint_pos = (
+                tgt_for_kp_pos.unsqueeze(1)
+                .expand(bs, num_kp, num_queries, kp_dim)
+                .reshape(
+                    bs * num_kp,
+                    num_queries,
+                    kp_dim,
+                )
+            )
+            q = swapped_keypoint_tgt + swapped_keypoint_pos
+            v = swapped_keypoint_tgt
+            swapped_out = m.inter_inst_kp_attn(q, key=q, value=v, need_weights=False)[0]
+            swapped_out = swapped_out.view(bs, num_kp, num_queries, kp_dim).transpose(1, 2)
+            keypoint_tgt = keypoint_tgt + m.inter_inst_kp_dropout(swapped_out)
+            keypoint_tgt = m.inter_inst_kp_norm(keypoint_tgt)
+
+        # ========== End of Cross-Keypoint Attention =============
+
+        # ========== Begin of Keypoint-Specific Cross-Attention =============
+        if self.keypoint_cross_attn:
+            keypoint_query = self.with_pos_embed(
+                keypoint_tgt, tgt_for_kp_pos.unsqueeze(2).expand(bs, num_queries, num_kp, kp_dim)
+            )
+            keypoint_query = keypoint_query.reshape(bs, num_queries * num_kp, kp_dim)
+            bbox_ref_for_kp = kp_token_reference if kp_token_reference is not None else (
+                reference_points.unsqueeze(2)
+                .expand(
+                    bs,
+                    num_queries,
+                    num_kp,
+                    reference_points.shape[2],
+                    reference_points.shape[3],
+                )
+                .reshape(bs, num_queries * num_kp, reference_points.shape[2], reference_points.shape[3])
+            )
+            kp_memory = kp_cross_attn_memory if kp_cross_attn_memory is not None else memory
+            keypoint_tgt = keypoint_tgt + m.kp_cross_attn_dropout(
+                m.kp_cross_attn(
+                    keypoint_query,
+                    bbox_ref_for_kp,
+                    m.memory_in_proj(kp_memory),
+                    spatial_shapes,
+                    level_start_index,
+                    memory_key_padding_mask,
+                    input_spatial_shapes_hw=spatial_shapes_hw,
+                ).reshape(bs, num_queries, num_kp, kp_dim)
+            )
+            keypoint_tgt = m.kp_cross_attn_norm(keypoint_tgt)
+
+        # ========== End of Keypoint-Specific Cross-Attention =============
+
+        # ========== Begin of Keypoint-Specific FFN =============
+        keypoint_tgt = keypoint_tgt + m.kp_dropout4(
+            m.kp_linear3(m.kp_dropout2(self.activation(m.kp_linear1(keypoint_tgt))))
+        )
+        keypoint_tgt = m.kp_norm5(keypoint_tgt)
+        # ========== End of Keypoint-Specific FFN =============
+
+        return tgt, keypoint_tgt
+
+    def forward_part(
+        self,
+        tgt: Tensor,
+        query_pos: Tensor,
+        keypoint_tgt: Tensor,
+        keypoint_pos: Tensor,
+        keypoint_class_mask: Tensor | None,
+        kp_token_reference: Tensor,
+        memory: Tensor,
+        kp_cross_attn_memory: Tensor | None,
+        spatial_shapes: Tensor | None,
+        spatial_shapes_hw: list[tuple[int, int]] | None,
+        level_start_index: Tensor | None,
+        memory_key_padding_mask: Tensor | None,
+    ) -> Tensor:
+        """Part branch of this layer with per-token reference boxes (part anchors); returns its tokens.
+
+        ``tgt`` are the person queries the original keypoint block of this layer read (before its write-back).
+        """
+        if self.part_branch is None:
+            raise ValueError("forward_part needs keypoint_part_branch")
+        return self._grouppose_keypoint_block(
+            self.part_branch,
+            tgt,
+            query_pos,
+            keypoint_tgt,
+            keypoint_pos,
+            keypoint_class_mask,
+            kp_token_reference,  # unused by the block once ``kp_token_reference`` is given; keeps the signature
+            memory,
+            kp_cross_attn_memory,
+            spatial_shapes,
+            spatial_shapes_hw,
+            level_start_index,
+            memory_key_padding_mask,
+            False,
+            kp_token_reference=kp_token_reference,
+        )[1]
+
     def forward_post(
         self,
         tgt: Tensor,
@@ -1725,6 +2682,9 @@ class TransformerDecoderLayer(nn.Module):
         keypoint_class_mask: Tensor | None = None,  # [1 + K, 1 + K]
         kp_cross_attn_memory: Tensor | None = None,
         kp_reference_points: Tensor | None = None,  # detrpose: [B, N * (1 + K), L, 4]
+        kp_fine: PartMemory | None = None,  # keypoint fine map: what the keypoint block reads
+        kp_fine_reference: Tensor | None = None,  # keypoint fine map: [B, N, 1, 4] person boxes on that map
+        kp_token_reference: Tensor | None = None,  # part regions: [B, N * K, L, 4] per-token reference boxes
     ) -> Tensor | tuple[Tensor, ...]:
         bs, num_queries, _ = tgt.shape
 
@@ -1788,99 +2748,42 @@ class TransformerDecoderLayer(nn.Module):
                     memory_key_padding_mask,
                 )
 
-            tgt_for_kp = self.inst_in_proj(tgt)
-            tgt_for_kp_pos = self.inst_pos_in_proj(query_pos)
-
-            # ========== Begin of Keypoint-Instance Self-Attention =============
-            _, n_queries, num_kp, kp_dim = keypoint_tgt.shape
-
-            tgt_expanded = tgt_for_kp.unsqueeze(2)  # [B, N, 1, C]
-            query_expanded = torch.zeros_like(tgt_for_kp).unsqueeze(2)  # [B, N, 1, C]
-
-            combined_feat = torch.cat([tgt_expanded, keypoint_tgt], dim=2)  # [B, N, 1 + K, C]
-            combined_pos = torch.cat([query_expanded, keypoint_pos], dim=2)  # [B, N, 1 + K, C]
-
-            combined_feat = combined_feat.reshape(bs * num_queries, 1 + num_kp, kp_dim)
-            combined_pos = combined_pos.reshape(bs * num_queries, 1 + num_kp, kp_dim)
-            q = k = combined_feat + combined_pos
-            v = combined_feat
-
-            combined_out = self.kp_inst_self_attn(
-                q, k, v, attn_mask=_additive_attn_mask(keypoint_class_mask, q.dtype), need_weights=False
-            )[0]
-            combined_out = combined_out.reshape(bs, num_queries, 1 + num_kp, kp_dim)
-            tgt2 = combined_out[:, :, 0, :]
-            keypoint_tgt2 = combined_out[:, :, 1:, :]
-
-            tgt = tgt + self.kp_inst_dropout(self.inst_out_proj(tgt2)) * self.instance_kp_layer_scale
-            tgt = self.kp_inst_norm(tgt)
-            keypoint_tgt = keypoint_tgt + self.kp_dropout(keypoint_tgt2)
-            keypoint_tgt = self.kp_norm(keypoint_tgt)
-
-            # ========== End of Keypoint-Instance Self-Attention =============
-
-            # ========== Begin of Cross-Keypoint Attention =============
-            if self.inter_instance_kp_attn:
-                swapped_keypoint_tgt = keypoint_tgt.transpose(1, 2).reshape(bs * num_kp, num_queries, kp_dim)
-                swapped_keypoint_pos = (
-                    tgt_for_kp_pos.unsqueeze(1)
-                    .expand(bs, num_kp, num_queries, kp_dim)
-                    .reshape(
-                        bs * num_kp,
-                        num_queries,
-                        kp_dim,
-                    )
-                )
-                q = swapped_keypoint_tgt + swapped_keypoint_pos
-                v = swapped_keypoint_tgt
-                swapped_out = self.inter_inst_kp_attn(q, key=q, value=v, need_weights=False)[0]
-                swapped_out = swapped_out.view(bs, num_kp, num_queries, kp_dim).transpose(1, 2)
-                keypoint_tgt = keypoint_tgt + self.inter_inst_kp_dropout(swapped_out)
-                keypoint_tgt = self.inter_inst_kp_norm(keypoint_tgt)
-
-            # ========== End of Cross-Keypoint Attention =============
-
-            # ========== Begin of Keypoint-Specific Cross-Attention =============
-            if self.keypoint_cross_attn:
-                keypoint_query = self.with_pos_embed(
-                    keypoint_tgt, tgt_for_kp_pos.unsqueeze(2).expand(bs, num_queries, num_kp, kp_dim)
-                )
-                keypoint_query = keypoint_query.reshape(bs, num_queries * num_kp, kp_dim)
-                bbox_ref_for_kp = (
-                    reference_points.unsqueeze(2)
-                    .expand(
-                        bs,
-                        num_queries,
-                        num_kp,
-                        reference_points.shape[2],
-                        reference_points.shape[3],
-                    )
-                    .reshape(bs, num_queries * num_kp, reference_points.shape[2], reference_points.shape[3])
-                )
-                kp_memory = kp_cross_attn_memory if kp_cross_attn_memory is not None else memory
-                keypoint_tgt = keypoint_tgt + self.kp_cross_attn_dropout(
-                    self.kp_cross_attn(
-                        keypoint_query,
-                        bbox_ref_for_kp,
-                        self.memory_in_proj(kp_memory),
-                        spatial_shapes,
-                        level_start_index,
-                        memory_key_padding_mask,
-                        input_spatial_shapes_hw=spatial_shapes_hw,
-                    ).reshape(bs, num_queries, num_kp, kp_dim)
-                )
-                keypoint_tgt = self.kp_cross_attn_norm(keypoint_tgt)
-
-            # ========== End of Keypoint-Specific Cross-Attention =============
-
-            # ========== Begin of Keypoint-Specific FFN =============
-            keypoint_tgt = keypoint_tgt + self.kp_dropout4(
-                self.kp_linear3(self.kp_dropout2(self.activation(self.kp_linear1(keypoint_tgt))))
+            shared = (
+                keypoint_class_mask, reference_points, memory, kp_cross_attn_memory, spatial_shapes, spatial_shapes_hw,
+                level_start_index, memory_key_padding_mask,
             )
-            keypoint_tgt = self.kp_norm5(keypoint_tgt)
-            # ========== End of Keypoint-Specific FFN =============
-
-            return tgt, keypoint_tgt
+            if kp_fine is not None:
+                # Keypoint fine map: the keypoint tokens (and a part branch run in this layer) read it in place of
+                # the projector's map.
+                if kp_fine_reference is None:
+                    raise ValueError("kp_fine needs kp_fine_reference")
+                shared = (
+                    keypoint_class_mask, kp_fine_reference, kp_fine.memory, None, kp_fine.spatial_shapes,
+                    kp_fine.spatial_shapes_hw, kp_fine.level_start_index, kp_fine.key_padding_mask,
+                )
+            if self.part_branch is None:
+                return self._grouppose_keypoint_block(
+                    self, tgt, query_pos, keypoint_tgt, keypoint_pos, *shared, True,
+                    kp_token_reference=kp_token_reference,
+                )
+            if self.part_anchor:
+                # Part anchors: original tokens only. ``tgt`` (the person queries before the write-back) is returned
+                # for the part branch, which the decoder runs after its last layer.
+                new_tgt, base_keypoint_tgt = self._grouppose_keypoint_block(
+                    self, tgt, query_pos, keypoint_tgt, keypoint_pos, *shared, True
+                )
+                return new_tgt, base_keypoint_tgt, tgt
+            # Part branch: the tokens are [K original, K branch]. The branch block gets the same inputs as the original
+            # one (the person queries before its write-back) with its own weights and tokens; its instance-slot output
+            # is dropped, so the box stream and the original tokens are untouched.
+            half = keypoint_tgt.shape[2] // 2
+            new_tgt, base_keypoint_tgt = self._grouppose_keypoint_block(
+                self, tgt, query_pos, keypoint_tgt[:, :, :half], keypoint_pos[:, :, :half], *shared, True
+            )
+            _, part_keypoint_tgt = self._grouppose_keypoint_block(
+                self.part_branch, tgt, query_pos, keypoint_tgt[:, :, half:], keypoint_pos[:, :, half:], *shared, False
+            )
+            return new_tgt, torch.cat([base_keypoint_tgt, part_keypoint_tgt], dim=2)
 
         return tgt
 
@@ -1902,6 +2805,9 @@ class TransformerDecoderLayer(nn.Module):
         keypoint_class_mask: Tensor | None = None,
         kp_cross_attn_memory: Tensor | None = None,
         kp_reference_points: Tensor | None = None,
+        kp_fine: PartMemory | None = None,
+        kp_fine_reference: Tensor | None = None,
+        kp_token_reference: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, ...]:
         return self.forward_post(
             tgt,
@@ -1920,7 +2826,19 @@ class TransformerDecoderLayer(nn.Module):
             keypoint_class_mask=keypoint_class_mask,
             kp_cross_attn_memory=kp_cross_attn_memory,
             kp_reference_points=kp_reference_points,
+            kp_fine=kp_fine,
+            kp_fine_reference=kp_fine_reference,
+            kp_token_reference=kp_token_reference,
         )
+
+
+# Submodules of the GroupPose keypoint block that the part branch owns a copy of (everything the block uses except
+# the write-back into the person query: inst_out_proj, kp_inst_dropout, kp_inst_norm, instance_kp_layer_scale).
+_PART_BRANCH_BLOCK_MODULES = (
+    "inst_in_proj", "inst_pos_in_proj", "memory_in_proj", "kp_inst_self_attn", "kp_norm", "kp_dropout",
+    "inter_inst_kp_attn", "inter_inst_kp_dropout", "inter_inst_kp_norm", "kp_cross_attn", "kp_cross_attn_dropout",
+    "kp_cross_attn_norm", "kp_linear1", "kp_dropout2", "kp_linear3", "kp_dropout4", "kp_norm5",
+)
 
 
 def _get_clones(module: nn.Module, num_clones: int) -> nn.ModuleList:
@@ -1957,6 +2875,13 @@ def build_transformer(args: BuilderArgs) -> Transformer:
         num_registers=getattr(args, "num_decoder_registers", 0),
         dual_projector_kp_only=getattr(args, "dual_projector_kp_only", False),
         detrpose_v2=_detrpose_v2_kwargs(args) if getattr(args, "keypoint_decoder", "grouppose") == "detrpose_v2" else None,
+        keypoint_part_branch=bool(getattr(args, "keypoint_part_branch", None)),
+        keypoint_part_anchors=getattr(args, "keypoint_part_anchors", None),
+        keypoint_part_regions=getattr(args, "keypoint_part_regions", None),
+        keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
+        keypoint_part_fine_stride=getattr(args, "keypoint_part_fine_stride", 0),
+        keypoint_fine_stride=getattr(args, "keypoint_fine_stride", 0),
+        keypoint_fine_guided=getattr(args, "keypoint_fine_guided", False),
     )
 
 
