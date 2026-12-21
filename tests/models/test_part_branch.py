@@ -948,7 +948,6 @@ class TestPartBranchEma:
         """A tensor equal to the model's is unchanged by any number of EMA updates."""
         torch.manual_seed(5)
         callback = RFDETREMACallback(decay=0.9998, tau=0)
-        callback._exact_frozen = True
         model_value = torch.randn(1000)
         averaged = model_value.clone()
         for step in range(200):
@@ -958,7 +957,6 @@ class TestPartBranchEma:
     def test_changed_tensor_follows_ema(self) -> None:
         """A tensor that differs from the model's moves by ``(1 - decay) * (model - ema)``."""
         callback = RFDETREMACallback(decay=0.9, tau=0)
-        callback._exact_frozen = True
         averaged = torch.zeros(4)
         callback._multi_avg_fn([averaged], [torch.ones(4)], 0)
         torch.testing.assert_close(averaged, torch.full((4,), 0.1))
