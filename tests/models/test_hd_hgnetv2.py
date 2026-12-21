@@ -300,3 +300,74 @@ class TestPartTokensCNN:
     def test_tiles_must_start_at_stage_zero(self) -> None:
         with pytest.raises(ValueError, match="start at 0"):
             PartTokensCNN(8, 16, 16, 4, [1, 2], 8, 4, tile=2, zoom=2)
+
+
+def _simplified_args(**train: Any) -> Any:
+    """Builder namespace of the simplified HD model: :func:`_args` without the second projector and part tokens, with
+    DETRPose-L's OKS loss / cost and the OKS score target.
+
+    Examples:
+        >>> args = _simplified_args()
+        >>> args.dual_projector, args.keypoint_part_tokens, args.keypoint_score_oks
+        (False, [], True)
+    """
+    args = _args(keypoint_part_oks_loss_coef=4.0, keypoint_part_oks_cost_coef=4.0, keypoint_score_oks=True, **train)
+    args.dual_projector = False
+    args.dual_projector_kp_only = False
+    args.cross_attn_projector_scale = None
+    args.keypoint_part_tokens = []
+    return args
+
+
+@pytest.fixture(scope="module")
+def simplified_model_and_args() -> tuple[LWDETR, Any]:
+    """The simplified HD model, random weights.
+
+    Examples:
+        >>> simplified_model_and_args()  # doctest: +SKIP (pytest fixture, not callable directly)
+    """
+    args = _simplified_args()
+    torch.manual_seed(0)
+    return build_model(args), args
+
+
+class TestSimplifiedHDModel:
+    """Base GroupPose model on the DETRPose-L encoder: P3 / P4 / P5 for the box tokens, the fine map from P3."""
+
+    def test_pieces(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
+        model, _ = simplified_model_and_args
+        assert model.backbone[0].cross_attn_projector is None
+        assert model.part_tokens is None
+        layer = model.transformer.decoder.layers[0]
+        assert layer.cross_attn.n_levels == 3
+        assert layer.kp_cross_attn.n_levels == 1
+
+    def test_fine_map_reads_p3(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
+        model, _ = simplified_model_and_args
+        seen: list[tuple[int, ...]] = []
+        handle = model.transformer.kp_fine_map.register_forward_hook(
+            lambda module, inputs, output: seen.extend([tuple(inputs[1].shape), tuple(output.shape)])
+        )
+        model.eval()
+        try:
+            with torch.no_grad():
+                model(_samples())
+        finally:
+            handle.remove()
+        width = model.transformer.d_model
+        assert seen == [(2, width, IMAGE // 8, IMAGE // 8), (2, width, IMAGE // 4, IMAGE // 4)]
+
+    def test_training_step(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
+        model, args = simplified_model_and_args
+        criterion, _ = build_criterion_and_postprocessors(args)
+        assert criterion.keypoint_score_oks
+        model.train()
+        criterion.train()
+        model.zero_grad()
+        losses = criterion(model(_samples(), _targets()), _targets())
+        assert "loss_keypoints_oks" in losses
+        total = sum(losses[key] * criterion.weight_dict[key] for key in losses if key in criterion.weight_dict)
+        assert torch.isfinite(total)
+        total.backward()
+        stem = model.backbone[0].encoder.stem.stem1.conv.weight
+        assert stem.grad is not None and torch.isfinite(stem.grad).all() and stem.grad.abs().sum() > 0
