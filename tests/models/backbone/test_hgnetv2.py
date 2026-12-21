@@ -201,7 +201,8 @@ class TestDetrPoseWeights:
         """Save a DETRPose-layout checkpoint from a randomised backbone; return its path and that backbone.
 
         Examples:
-            >>> TestDetrPoseWeights._checkpoint(Path("."), False)  # doctest: +SKIP (writes a file)
+            >>> # writes a file
+            >>> TestDetrPoseWeights._checkpoint(Path("."), False)  # doctest: +SKIP
         """
         source = _backbone()
         _randomise(source, seed=1)

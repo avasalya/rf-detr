@@ -172,6 +172,8 @@ def test_loss_keypoints_multiclass_schema_kmax_targets() -> None:
 def _score_case(visible: float) -> tuple[dict[str, torch.Tensor], list[dict[str, torch.Tensor]]]:
     """One query whose keypoints equal the target's exactly while its box is off (IoU < 1).
 
+    The logit is not 0: at logit 0 the IA-BCE loss of a matched query is ``log 2`` whatever its target.
+
     Examples:
         >>> outputs, targets = _score_case(visible=2.0)
         >>> outputs["pred_keypoints"].shape, targets[0]["keypoints"].shape
@@ -179,7 +181,7 @@ def _score_case(visible: float) -> tuple[dict[str, torch.Tensor], list[dict[str,
     """
     keypoints = torch.tensor([[[0.4, 0.4], [0.5, 0.5], [0.6, 0.6]]])
     outputs = {
-        "pred_logits": torch.zeros(1, 1, 2),
+        "pred_logits": torch.full((1, 1, 2), 0.5),
         "pred_boxes": torch.tensor([[[0.55, 0.55, 0.3, 0.3]]]),
         "pred_keypoints": torch.cat([keypoints, torch.zeros(1, 3, 6)], dim=-1)[None],
     }

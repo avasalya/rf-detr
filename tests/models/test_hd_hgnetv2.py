@@ -176,7 +176,8 @@ def hd_model_and_args() -> tuple[LWDETR, Any]:
     """The HD model with keypoint denoising (4 pairs per image), random weights.
 
     Examples:
-        >>> hd_model_and_args()  # doctest: +SKIP (pytest fixture, not callable directly)
+        >>> # a pytest fixture, not callable directly
+        >>> hd_model_and_args()  # doctest: +SKIP
     """
     args = _args(keypoint_dn_number=4)
     torch.manual_seed(0)
@@ -324,7 +325,8 @@ def simplified_model_and_args() -> tuple[LWDETR, Any]:
     """The simplified HD model, random weights.
 
     Examples:
-        >>> simplified_model_and_args()  # doctest: +SKIP (pytest fixture, not callable directly)
+        >>> # a pytest fixture, not callable directly
+        >>> simplified_model_and_args()  # doctest: +SKIP
     """
     args = _simplified_args()
     torch.manual_seed(0)

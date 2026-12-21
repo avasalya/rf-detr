@@ -1566,6 +1566,7 @@ class SetCriterion(nn.Module):
             type(self) is not SetCriterion
             or not getattr(self, "_compile_batched_detection_losses", False)
             or not getattr(self, "ia_bce_loss", False)
+            or getattr(self, "keypoint_score_oks", False)  # the fused kernel scores by box IoU only
             or getattr(self, "losses", []) != ["labels", "boxes", "cardinality"]
             or len(matched_outputs) < 2
             or len(matched_targets) != len(matched_outputs)
