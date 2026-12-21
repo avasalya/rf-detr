@@ -39,7 +39,9 @@ class TestInflateDeformAttnLevels:
         """``(one level with random weights, three levels loaded from its inflated state)``.
 
         Examples:
-            >>> one, three = TestInflateDeformAttnLevels._pair()
+            >>> from unittest import mock
+            >>> with mock.patch("rfdetr.models.weights.logger"):  # keep the info line out of the doctest output
+            ...     one, three = TestInflateDeformAttnLevels._pair()
             >>> one.n_levels, three.n_levels
             (1, 3)
         """
