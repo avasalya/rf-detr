@@ -306,18 +306,20 @@ class TestPartTokensCNN:
 
 
 def _simplified_args(**train: Any) -> Any:
-    """Builder namespace of the simplified HD model: :func:`_args` without the second projector and part tokens, with
-    DETRPose-L's OKS loss / cost and the OKS score target.
+    """Builder namespace of the simplified HD model: the base GroupPose model on HGNetV2 + hybrid encoder, no second
+    projector, no fine map, no part pieces; DETRPose-L's OKS loss / cost and the OKS score target.
 
     Examples:
         >>> args = _simplified_args()
-        >>> args.dual_projector, args.keypoint_part_tokens, args.keypoint_score_oks
-        (False, [], True)
+        >>> args.dual_projector, args.keypoint_fine_stride, args.keypoint_part_regions, args.keypoint_score_oks
+        (False, 0, [], True)
     """
     args = _args(keypoint_part_oks_loss_coef=4.0, keypoint_part_oks_cost_coef=4.0, keypoint_score_oks=True, **train)
     args.dual_projector = False
     args.dual_projector_kp_only = False
     args.cross_attn_projector_scale = None
+    args.keypoint_fine_stride = 0
+    args.keypoint_part_regions = []
     args.keypoint_part_tokens = []
     return args
 
@@ -336,30 +338,23 @@ def simplified_model_and_args() -> tuple[LWDETR, Any]:
 
 
 class TestSimplifiedHDModel:
-    """Base GroupPose model on the DETRPose-L encoder: P3 / P4 / P5 for the box tokens, the fine map from P3."""
+    """Base GroupPose model on the DETRPose-L encoder: box and keypoint tokens read P3 / P4 / P5, as in DETRPose."""
 
     def test_pieces(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
         model, _ = simplified_model_and_args
         assert model.backbone[0].cross_attn_projector is None
         assert model.part_tokens is None
+        assert getattr(model.transformer, "kp_fine_map", None) is None
         layer = model.transformer.decoder.layers[0]
         assert layer.cross_attn.n_levels == 3
-        assert layer.kp_cross_attn.n_levels == 1
+        assert layer.kp_cross_attn.n_levels == 3
 
-    def test_fine_map_reads_p3(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
+    def test_inference(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
         model, _ = simplified_model_and_args
-        seen: list[tuple[int, ...]] = []
-        handle = model.transformer.kp_fine_map.register_forward_hook(
-            lambda module, inputs, output: seen.extend([tuple(inputs[1].shape), tuple(output.shape)])
-        )
         model.eval()
-        try:
-            with torch.no_grad():
-                model(_samples())
-        finally:
-            handle.remove()
-        width = model.transformer.d_model
-        assert seen == [(2, width, IMAGE // 8, IMAGE // 8), (2, width, IMAGE // 4, IMAGE // 4)]
+        with torch.no_grad():
+            out = model(_samples())
+        assert out["pred_keypoints"].shape[:3] == (2, NUM_QUERIES, NUM_KEYPOINTS)
 
     def test_training_step(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
         model, args = simplified_model_and_args
@@ -375,3 +370,5 @@ class TestSimplifiedHDModel:
         total.backward()
         stem = model.backbone[0].encoder.stem.stem1.conv.weight
         assert stem.grad is not None and torch.isfinite(stem.grad).all() and stem.grad.abs().sum() > 0
+        kp_attn = model.transformer.decoder.layers[0].kp_cross_attn.value_proj.weight
+        assert kp_attn.grad is not None and kp_attn.grad.abs().sum() > 0
