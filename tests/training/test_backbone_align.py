@@ -247,11 +247,13 @@ class TestCalibrateOutputNorms:
 
         calibrate_output_norms(model, teacher, samples)
 
-        student_maps, _ = model["backbone"][0](samples)
-        target = teacher[0](samples)[0][0].tensors
+        with torch.no_grad():
+            student_maps, _ = model["backbone"][0](samples)
+            target = teacher[0](samples)[0][0].tensors
         for level in student_maps:
-            assert level.tensors.mean(dim=(0, 2, 3)) == pytest.approx(target.mean(dim=(0, 2, 3)), abs=1e-4)
-            assert level.tensors.std(dim=(0, 2, 3)) == pytest.approx(target.std(dim=(0, 2, 3)), rel=1e-3)
+            mean, std = level.tensors.mean(dim=(0, 2, 3)), level.tensors.std(dim=(0, 2, 3))
+            assert mean.tolist() == pytest.approx(target.mean(dim=(0, 2, 3)).tolist(), abs=1e-4)
+            assert std.tolist() == pytest.approx(target.std(dim=(0, 2, 3)).tolist(), rel=1e-3)
 
     def test_map_error_falls(self) -> None:
         torch.manual_seed(0)
