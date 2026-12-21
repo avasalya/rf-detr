@@ -51,7 +51,12 @@ from rfdetr.models.weights import (
     load_pretrain_weights,
 )
 from rfdetr.training.block_fisher import BlockFisher, restrict_loss_to_keypoints
-from rfdetr.training.backbone_align import backbone_align_terms, build_align_teacher, freeze_all_but_backbone
+from rfdetr.training.backbone_align import (
+    backbone_align_terms,
+    build_align_teacher,
+    calibrate_output_norms,
+    freeze_all_but_backbone,
+)
 from rfdetr.training.feature_distill import BackboneMapCapture, feature_distill_loss, split_batch, teacher_side
 from rfdetr.training.callbacks.coco_eval import _get_ema_inner_module
 from rfdetr.training.callbacks.lr_plateau import PlateauLRScaleCallback
@@ -625,6 +630,8 @@ class RFDETRModelModule(LightningModule):
         # the two backbones. The teacher sits in a tuple so it is no submodule: it is not saved in checkpoints, not
         # averaged by the EMA, not switched to train mode and not seen by the optimizer.
         self._align_teacher: tuple[Any] | None = None
+        # Output norms set to the teacher's channel statistics before the first step (never on a resume).
+        self._align_calibrated = False
         align_teacher_path = getattr(train_config, "backbone_align_teacher", None)
         if isinstance(align_teacher_path, str):
             teacher = build_align_teacher(
@@ -1331,6 +1338,37 @@ class RFDETRModelModule(LightningModule):
         )
         return loss
 
+    @torch.no_grad()
+    def _copy_into_ema(self, names: list[str]) -> int:
+        """Copy the named live parameters of ``self.model`` into the EMA's averaged model, when there is one.
+
+        A weight set outside the optimizer (the alignment calibration) would otherwise reach the EMA only at the
+        EMA's own pace (decay 0.9998: 12% of the old value is left after 10,000 steps).
+
+        Args:
+            names: Parameter names relative to ``self.model``.
+
+        Returns:
+            Number of EMA tensors overwritten.
+        """
+        try:
+            callbacks = list(self.trainer.callbacks)
+        except RuntimeError:
+            return 0
+        averages = [getattr(callback, "_average_model", None) for callback in callbacks]
+        average = next((model for model in averages if model is not None), None)
+        if average is None:
+            return 0
+        live = dict(self.named_parameters())
+        wanted = {f"model.{name}" for name in names}
+        copied = 0
+        for name, parameter in average.module.named_parameters():
+            if name in wanted and name in live:
+                parameter.copy_(live[name].detach().to(device=parameter.device, dtype=parameter.dtype))
+                copied += 1
+        logger.info("Backbone alignment: %d calibrated tensors copied into the EMA", copied)
+        return copied
+
     def _backbone_align_step(self, samples: Any, batch_idx: int, batch_size: int) -> Tensor:
         """One backbone-alignment step: L2 loss between the student's and the frozen teacher's backbone maps.
 
@@ -1350,6 +1388,10 @@ class RFDETRModelModule(LightningModule):
         teacher = self._align_teacher[0]
         if next(teacher.parameters()).device != samples.tensors.device:
             teacher.to(samples.tensors.device)
+        if not self._align_calibrated:
+            if self.global_step == 0:
+                self._copy_into_ema(calibrate_output_norms(self.model, teacher, samples))
+            self._align_calibrated = True
         terms = backbone_align_terms(self.model, teacher, samples)
         loss = cast(Tensor, sum(terms.values()))
         logger.info("TRAIN_LOSS_DONE: epoch=%s batch=%d loss=%.6f",

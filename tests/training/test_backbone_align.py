@@ -18,12 +18,14 @@ from rfdetr._namespace import _namespace_from_configs
 from rfdetr.config import RFDETRNanoConfig, TrainConfig
 from rfdetr.models import build_model
 from rfdetr.models.backbone.dinov2_with_windowed_attn import WindowedDinov2WithRegistersBackbone
+from rfdetr.models.backbone.projector import LayerNorm
 from rfdetr.training.backbone_align import (
     _map_losses,
     _worst_token_losses,
     backbone_align_loss,
     backbone_align_terms,
     build_align_teacher,
+    calibrate_output_norms,
     freeze_all_but_backbone,
     teacher_backbone_state,
 )
@@ -174,6 +176,111 @@ class TestBackboneAlignLoss:
 
         with pytest.raises(ValueError, match="second projector"):
             backbone_align_loss(model, teacher, images())
+
+
+class NormedProjector(nn.Module):
+    """Stand-in projector: a 1x1 convolution and a channel LayerNorm per output level (as the HD projectors).
+
+    Examples:
+        >>> NormedProjector(2)(torch.zeros(1, 3, 4, 4))[1].shape
+        torch.Size([1, 5, 4, 4])
+    """
+
+    def __init__(self, levels: int) -> None:
+        super().__init__()
+        self.convs = nn.ModuleList([nn.Conv2d(3, 5, 1) for _ in range(levels)])
+        self.norms = nn.ModuleList([LayerNorm(5) for _ in range(levels)])
+
+    def forward(self, x: Tensor) -> list[Tensor]:
+        """Return one normalised map per level."""
+        return [norm(conv(x)) for conv, norm in zip(self.convs, self.norms)]
+
+
+class NormedBackbone(nn.Module):
+    """Stand-in for the HD ``Backbone``: two projectors of ``levels`` maps each, every map ending with a LayerNorm.
+
+    Examples:
+        >>> maps, cross = NormedBackbone(2)(images())
+        >>> len(maps), len(cross), maps[0].tensors.shape
+        (2, 2, torch.Size([2, 5, 24, 24]))
+    """
+
+    def __init__(self, levels: int) -> None:
+        super().__init__()
+        self.projector = NormedProjector(levels)
+        self.cross_attn_projector = NormedProjector(levels)
+
+    def forward(self, samples: NestedTensor) -> tuple[list[NestedTensor], list[NestedTensor]]:
+        """Return both projectors' maps."""
+        x = samples.tensors
+        return (
+            [NestedTensor(m, None, True) for m in self.projector(x)],
+            [NestedTensor(m, None, True) for m in self.cross_attn_projector(x)],
+        )
+
+
+class TestCalibrateOutputNorms:
+    """Before the first step the output norms take the teacher maps' per-channel mean and spread."""
+
+    @staticmethod
+    def _teacher() -> nn.Module:
+        """Teacher whose single maps have per-channel means 0.1 * c and spreads 0.05 * (c + 1).
+
+        Examples:
+            >>> maps, cross = TestCalibrateOutputNorms._teacher()[0](images())
+            >>> len(maps), maps[0].tensors.shape
+            (1, torch.Size([2, 5, 24, 24]))
+        """
+        torch.manual_seed(1)
+        teacher = NormedBackbone(1)
+        with torch.no_grad():
+            for projector in (teacher.projector, teacher.cross_attn_projector):
+                projector.norms[0].weight.copy_(0.05 * torch.arange(1, 6, dtype=torch.float32))
+                projector.norms[0].bias.copy_(0.1 * torch.arange(5, dtype=torch.float32))
+        return nn.Sequential(teacher)
+
+    def test_student_maps_take_the_teacher_channel_statistics(self) -> None:
+        torch.manual_seed(0)
+        model = nn.ModuleDict({"backbone": nn.Sequential(NormedBackbone(3))})
+        teacher = self._teacher()
+        samples = images()
+
+        calibrate_output_norms(model, teacher, samples)
+
+        student_maps, _ = model["backbone"][0](samples)
+        target = teacher[0](samples)[0][0].tensors
+        for level in student_maps:
+            assert level.tensors.mean(dim=(0, 2, 3)) == pytest.approx(target.mean(dim=(0, 2, 3)), abs=1e-4)
+            assert level.tensors.std(dim=(0, 2, 3)) == pytest.approx(target.std(dim=(0, 2, 3)), rel=1e-3)
+
+    def test_map_error_falls(self) -> None:
+        torch.manual_seed(0)
+        model = nn.ModuleDict({"backbone": nn.Sequential(NormedBackbone(3))})
+        teacher = self._teacher()
+        before = backbone_align_terms(model, teacher, images())
+
+        calibrate_output_norms(model, teacher, images())
+
+        after = backbone_align_terms(model, teacher, images())
+        assert all(float(after[name]) < float(before[name]) for name in before if not name.endswith("_worst"))
+
+    def test_names_every_set_tensor(self) -> None:
+        model = nn.ModuleDict({"backbone": nn.Sequential(NormedBackbone(2))})
+
+        names = calibrate_output_norms(model, self._teacher(), images())
+
+        assert names == [
+            f"backbone.0.{projector}.norms.{level}.{kind}"
+            for projector in ("projector", "cross_attn_projector")
+            for level in range(2)
+            for kind in ("weight", "bias")
+        ]
+
+    def test_projector_without_output_norms_is_an_error(self) -> None:
+        model = stand_in_model(4)
+
+        with pytest.raises(ValueError, match="one output norm per level"):
+            calibrate_output_norms(model, stand_in_model(4)["backbone"], images())
 
 
 class TestSingleLevelTeacher:

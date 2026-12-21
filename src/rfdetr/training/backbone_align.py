@@ -229,6 +229,114 @@ def _worst_token_losses(student: list[NestedTensor], teacher: list[NestedTensor]
     return losses
 
 
+def _output_norms(projector: nn.Module, levels: int, name: str) -> list[nn.Module]:
+    """The channel LayerNorm that ends each output level of a projector.
+
+    Args:
+        projector: A projector whose ``norms`` hold one channel LayerNorm per output level (the hybrid encoder
+            projector and the hybrid keypoint projector of the HD model).
+        levels: Number of output levels.
+        name: Name of the projector, for error messages.
+
+    Returns:
+        One norm per level.
+
+    Raises:
+        ValueError: If the projector has no such norms.
+
+    Examples:
+        >>> from rfdetr.models.backbone.projector import LayerNorm
+        >>> projector = nn.Module()
+        >>> projector.norms = nn.ModuleList([LayerNorm(4), LayerNorm(4)])
+        >>> len(_output_norms(projector, 2, "maps"))
+        2
+    """
+    norms = getattr(projector, "norms", None)
+    if not isinstance(norms, nn.ModuleList) or len(norms) != levels:
+        raise ValueError(f"Backbone alignment calibration: {name} needs one output norm per level")
+    for norm in norms:
+        weight, bias = getattr(norm, "weight", None), getattr(norm, "bias", None)
+        if not isinstance(weight, Tensor) or not isinstance(bias, Tensor) or weight.dim() != 1:
+            raise ValueError(f"Backbone alignment calibration: {name} output norms need a per-channel weight and bias")
+    return list(norms)
+
+
+def _channel_moments(maps: Tensor, mask: Tensor | None) -> Tensor:
+    """Per-channel count, sum and sum of squares over every unpadded position (float64, summed over ranks).
+
+    Args:
+        maps: Feature maps ``(batch, channels, height, width)``.
+        mask: Padding mask ``(batch, height, width)`` (``True`` = padding) or ``None``.
+
+    Returns:
+        Tensor ``(3, channels)``: count, sum, sum of squares.
+
+    Examples:
+        >>> moments = _channel_moments(torch.ones(1, 2, 2, 2), None)
+        >>> moments[:, 0].tolist()
+        [4.0, 4.0, 4.0]
+    """
+    values = maps.detach().double().permute(1, 0, 2, 3).flatten(1)
+    if mask is not None:
+        values = values[:, ~mask.flatten()]
+    count = torch.full_like(values[:, 0], float(values.shape[1]))
+    moments = torch.stack([count, values.sum(dim=1), values.pow(2).sum(dim=1)])
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.all_reduce(moments)
+    return moments
+
+
+@torch.no_grad()
+def calibrate_output_norms(model: nn.Module, teacher: Joiner, samples: NestedTensor) -> list[str]:
+    """Set each output LayerNorm's per-channel scale and offset so its map has the teacher map's channel statistics.
+
+    A fresh projector outputs maps of variance about 1 per channel, the teacher's have per-channel means spread by
+    0.18 and per-channel spreads of about 0.08 (ref 1272, total variance 0.04). Job 277002 (HGNetV2-B4 aligned to ref
+    1272) measured that 98% of the start error is this per-channel scale and offset: the map error fell from 1.03 to
+    0.013 when each channel was only rescaled, and after 2,612 steps it was still 0.30 (0.007 rescaled), so the frozen
+    decoder read nothing (whole-body AP 0.00). This sets the scale and offset from the data once, before the first
+    step: the data-dependent initialisation of "Weight Normalization: A Simple Reparameterization to Accelerate
+    Training of Deep Neural Networks" (https://arxiv.org/abs/1602.07868), with the teacher's statistics as the target
+    in place of zero mean and unit variance. Statistics are summed over every rank, so all ranks set the same values.
+
+    Args:
+        model: The model being aligned (``model.backbone[0]`` with ``projector`` and, when present,
+            ``cross_attn_projector``, each ending its levels with a channel LayerNorm).
+        teacher: Frozen teacher backbone (:func:`build_align_teacher`).
+        samples: The batch of images the statistics come from.
+
+    Returns:
+        Names (relative to ``model``) of the norm parameters that were set.
+    """
+    teacher_maps, teacher_cross = teacher[0](samples)
+    backbone = cast(Any, model).backbone[0]
+    student_maps, student_cross = backbone(samples)
+    pyramids = [("projector", student_maps, teacher_maps)]
+    if student_cross is not None and teacher_cross is not None:
+        pyramids.append(("cross_attn_projector", student_cross, teacher_cross))
+    calibrated: list[str] = []
+    for attribute, student_list, teacher_list in pyramids:
+        norms = _output_norms(getattr(backbone, attribute), len(student_list), attribute)
+        for level, (norm, (source, target, mask)) in enumerate(
+            zip(norms, _paired_maps(student_list, teacher_list, attribute))
+        ):
+            student_moments = _channel_moments(source, mask)
+            teacher_moments = _channel_moments(target, mask)
+            student_mean = student_moments[1] / student_moments[0]
+            student_std = (student_moments[2] / student_moments[0] - student_mean.pow(2)).clamp_min(1e-12).sqrt()
+            teacher_mean = teacher_moments[1] / teacher_moments[0]
+            teacher_std = (teacher_moments[2] / teacher_moments[0] - teacher_mean.pow(2)).clamp_min(0.0).sqrt()
+            gain = teacher_std / student_std
+            # y = w * x_hat + b  ->  (y - mean) * gain + teacher_mean
+            new_weight = norm.weight.double() * gain
+            new_bias = (norm.bias.double() - student_mean) * gain + teacher_mean
+            norm.weight.copy_(new_weight.to(norm.weight.dtype))
+            norm.bias.copy_(new_bias.to(norm.bias.dtype))
+            calibrated += [f"backbone.0.{attribute}.norms.{level}.weight", f"backbone.0.{attribute}.norms.{level}.bias"]
+    logger.info("Backbone alignment: %d output-norm tensors set to the teacher's channel statistics", len(calibrated))
+    return calibrated
+
+
 def backbone_align_terms(model: nn.Module, teacher: Joiner, samples: NestedTensor) -> dict[str, Tensor]:
     """Per-map losses of one alignment step: the student's backbone maps against the frozen teacher's, same images.
 
