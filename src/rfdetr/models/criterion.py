@@ -32,6 +32,7 @@ from rfdetr.models.heads.segmentation import (
     point_sample,
 )
 from rfdetr.models.matcher import HungarianMatcher
+from rfdetr.models.part_oks import WHOLEBODY_PART_NAMES, part_oks_loss, scaled_oks_sigmas
 from rfdetr.models.part_units import part_only_images, strip_part_only
 from rfdetr.models.math import accuracy
 from rfdetr.utilities import box_ops
@@ -482,8 +483,7 @@ def sigmoid_ce_loss(
 sigmoid_ce_loss_jit = sigmoid_ce_loss if sys.version_info >= (3, 14) else torch.jit.script(sigmoid_ce_loss)
 
 
-_WHOLEBODY_PART_NAMES = (("body", 0, 17), ("foot", 17, 23), ("face", 23, 91), ("lefthand", 91, 112),
-                         ("righthand", 112, 133))
+_WHOLEBODY_PART_NAMES = WHOLEBODY_PART_NAMES
 _WHOLEBODY_PARTS = tuple((start, end) for _, start, end in _WHOLEBODY_PART_NAMES)
 
 
@@ -632,6 +632,8 @@ class SetCriterion(nn.Module):
         keypoint_famo_lr: float = 0.025,
         keypoint_famo_gamma: float = 0.01,
         part_unit_groups: list[list[int]] | None = None,
+        keypoint_part_oks_loss: bool = False,
+        keypoint_oks_sigma_scale: dict[str, float] | None = None,
     ) -> None:
         """Create the criterion.
 
@@ -651,6 +653,9 @@ class SetCriterion(nn.Module):
             part_unit_groups: parts as ``[start, end)`` keypoint ranges when the model trains part units
                 (``keypoint_part_anchor_units``): part-only instances are removed from the targets, and the keypoint
                 loss of the model's part units (``outputs["part_units"]``) is added to the keypoint losses
+            keypoint_part_oks_loss: add ``loss_keypoints_oks``, the per-part OKS loss (rfdetr.models.part_oks), to
+                the keypoint losses; needs ``keypoint_oks_sigmas``
+            keypoint_oks_sigma_scale: per-part factor on ``keypoint_oks_sigmas`` for that loss only
         """
         super().__init__()
         self.part_unit_groups = [[int(start), int(end)] for start, end in (part_unit_groups or [])]
@@ -676,6 +681,17 @@ class SetCriterion(nn.Module):
         self.register_buffer(
             "keypoint_oks_sigmas",
             torch.tensor(keypoint_oks_sigmas, dtype=torch.float32) if keypoint_oks_sigmas else None,
+            persistent=False,
+        )
+        if keypoint_part_oks_loss and not keypoint_oks_sigmas:
+            raise ValueError("keypoint_part_oks_loss_coef > 0 needs keypoint_oks_sigmas")
+        self.keypoint_part_oks_loss = keypoint_part_oks_loss
+        self.part_oks_sigmas: Tensor | None
+        self.register_buffer(
+            "part_oks_sigmas",
+            torch.tensor(scaled_oks_sigmas(keypoint_oks_sigmas, keypoint_oks_sigma_scale), dtype=torch.float32)
+            if keypoint_oks_sigmas
+            else None,
             persistent=False,
         )
         keypoint_classes = [i for i, n in enumerate(self.num_keypoints_per_class) if n > 0]
@@ -1175,6 +1191,20 @@ class SetCriterion(nn.Module):
             for name, value in zip(names, values):
                 key = f"loss_keypoints_{name}"
                 term = value.sum() / num_boxes
+                losses[key] = losses[key] + term if key in losses else term
+            if self.keypoint_part_oks_loss:
+                assert self.part_oks_sigmas is not None
+                num_kp = target_keypoints.shape[1]
+                weights = self.keypoint_loss_weights
+                oks_loss = part_oks_loss(
+                    prediction[..., :num_kp, :2],
+                    target_keypoints.to(prediction.device),
+                    target_boxes.to(prediction.device),
+                    self.part_oks_sigmas[:num_kp].to(prediction.device),
+                    weights[:num_kp].to(prediction.device) if weights is not None else None,
+                )
+                term = oks_loss.sum() / num_boxes
+                key = "loss_keypoints_oks"
                 losses[key] = losses[key] + term if key in losses else term
         return losses
 

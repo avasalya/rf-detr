@@ -38,6 +38,7 @@ from torch.nn.utils.rnn import pad_sequence
 from rfdetr.models import _assignment
 from rfdetr.models.heads.detrpose_v2 import keypoint_oks
 from rfdetr.models.heads.keypoints import compute_keypoint_matching_cost
+from rfdetr.models.part_oks import part_oks_loss, scaled_oks_sigmas
 from rfdetr.models.heads.segmentation import point_sample
 from rfdetr.utilities.box_ops import (
     batch_dice_loss,
@@ -159,6 +160,8 @@ class HungarianMatcher(nn.Module):
         cost_oks: float = 0.0,
         keypoint_oks_sigmas: list[float] | None = None,
         keypoint_oks_weights: list[float] | None = None,
+        cost_part_oks: float = 0.0,
+        keypoint_oks_sigma_scale: dict[str, float] | None = None,
     ):
         """Creates the matcher.
 
@@ -172,6 +175,8 @@ class HungarianMatcher(nn.Module):
             mask_point_sample_ratio: Downsampling ratio for mask point sampling.
             cost_mask_ce: Relative weight of the binary cross-entropy mask cost.
             cost_mask_dice: Relative weight of the Dice mask cost.
+            cost_part_oks: Weight of the GroupPose per-part OKS cost (rfdetr.models.part_oks); 0 disables it.
+            keypoint_oks_sigma_scale: Per-part factor on ``keypoint_oks_sigmas`` for that cost only.
         """
         super().__init__()
         self.cost_class = cost_class
@@ -191,6 +196,13 @@ class HungarianMatcher(nn.Module):
         self.cost_oks = cost_oks
         self.keypoint_oks_sigmas = keypoint_oks_sigmas
         self.keypoint_oks_weights = keypoint_oks_weights
+        # GroupPose per-part OKS cost (rfdetr.models.part_oks), with the training sigmas (scaled per part).
+        self.cost_part_oks = cost_part_oks
+        if cost_part_oks > 0 and keypoint_oks_sigmas is None:
+            raise ValueError("keypoint_part_oks_cost_coef > 0 needs keypoint_oks_sigmas")
+        self.part_oks_sigmas = (
+            scaled_oks_sigmas(keypoint_oks_sigmas, keypoint_oks_sigma_scale) if keypoint_oks_sigmas else None
+        )
         keypoint_classes = [i for i, n in enumerate(self.num_keypoints_per_class) if n > 0]
         self.pose_class_index = keypoint_classes[0] if keypoint_classes else 0
         self._warned_non_finite_costs = False
@@ -1102,6 +1114,7 @@ class HungarianMatcher(nn.Module):
             cost_visible = cost_visible.flatten(0, 1)
             cost_nll = cost_nll.flatten(0, 1)
             cost_oks = None
+            cost_part = None
             if self.cost_oks > 0 and self.keypoint_oks_sigmas is not None:
                 pred_xy = match_keypoints.flatten(0, 1)[..., : tgt_keypoints.shape[1], :2].float()
                 sigmas = pred_xy.new_tensor(self.keypoint_oks_sigmas)[: tgt_keypoints.shape[1]]
@@ -1115,6 +1128,22 @@ class HungarianMatcher(nn.Module):
                 )
                 has_kps = (tgt_keypoints[..., 2] > 0).any(-1)
                 cost_oks = torch.where(has_kps[None, :], 1 - oks, torch.zeros_like(oks))
+            if self.cost_part_oks > 0 and self.part_oks_sigmas is not None:
+                pred_xy = match_keypoints.flatten(0, 1)[..., : tgt_keypoints.shape[1], :2].float()
+                weights = (
+                    pred_xy.new_tensor(self.keypoint_oks_weights)[: tgt_keypoints.shape[1]]
+                    if self.keypoint_oks_weights is not None
+                    else None
+                )
+                part_cost = part_oks_loss(
+                    pred_xy,
+                    tgt_keypoints.float(),
+                    tgt_bbox.float(),
+                    pred_xy.new_tensor(self.part_oks_sigmas)[: tgt_keypoints.shape[1]],
+                    weights,
+                    pairwise=True,
+                )
+                cost_part = part_cost
 
         # Final cost matrix
         cost_matrix: Tensor = self.cost_bbox * cost_bbox + self.cost_class * cost_class + self.cost_giou * cost_giou
@@ -1130,6 +1159,8 @@ class HungarianMatcher(nn.Module):
             )
             if cost_oks is not None:
                 cost_matrix = cost_matrix + self.cost_oks * cost_oks
+            if cost_part is not None:
+                cost_matrix = cost_matrix + self.cost_part_oks * cost_part
         if "pose_match_mask" in outputs and tgt_ids.numel() > 0:
             # detrpose_v2: a person should be matched to a query that carries a pose-stream query; the others are
             # only used once every pose-carrying query is taken (e.g. more people than spawned candidates).
@@ -1200,7 +1231,11 @@ def build_matcher(args: Any) -> HungarianMatcher:
         "cost_oks": getattr(args, "keypoint_oks_cost_coef", 0.0)
         if getattr(args, "keypoint_decoder", "grouppose") == "detrpose_v2"
         else 0.0,
+        "cost_part_oks": getattr(args, "keypoint_part_oks_cost_coef", 0.0)
+        if getattr(args, "keypoint_decoder", "grouppose") != "detrpose_v2"
+        else 0.0,
         "keypoint_oks_sigmas": getattr(args, "keypoint_oks_sigmas", None),
+        "keypoint_oks_sigma_scale": getattr(args, "keypoint_oks_sigma_scale", None),
         "keypoint_oks_weights": getattr(args, "keypoint_loss_weights", None),
     }
     if args.segmentation_head:

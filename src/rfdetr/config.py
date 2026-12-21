@@ -1580,6 +1580,14 @@ class TrainConfig(BaseConfig):
     keypoint_oks_loss_coef: float = 4.0
     keypoint_vfl_loss_coef: float = 2.0
     keypoint_oks_cost_coef: float = 4.0
+    # GroupPose: DETRPose's OKS loss and OKS matching cost ("DETRPose: Real-time end-to-end transformer model for
+    # multi-person pose estimation", https://arxiv.org/abs/2506.13027; DETRPose-L config: loss_oks 4.0, cost_oks 4.0),
+    # taken per COCO-WholeBody part (rfdetr.models.part_oks). 0 = off (the GroupPose default so far).
+    keypoint_part_oks_loss_coef: float = 0.0
+    keypoint_part_oks_cost_coef: float = 0.0
+    # Per-part factor on keypoint_oks_sigmas in the OKS loss and matching cost only (never in evaluation), e.g.
+    # {face: 0.5, lefthand: 0.5, righthand: 0.5}; parts: body, foot, face, lefthand, righthand.
+    keypoint_oks_sigma_scale: dict[str, float] = Field(default_factory=dict)
     # FAMO (NeurIPS'23) balancing of the five COCO-WholeBody parts: dynamic part shares (start = the shares of
     # keypoint_loss_weights) so a part whose loss stalls gains weight; needs 133 keypoint_loss_weights.
     keypoint_famo: bool = False

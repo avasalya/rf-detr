@@ -1829,11 +1829,19 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
         weight_dict["loss_mask_dice"] = args.mask_dice_loss_coef
     # Detection-only training args may omit keypoint loss knobs; read them only for keypoint mode.
     has_keypoints = getattr(args, "use_grouppose_keypoints", False)
+    # GroupPose per-part OKS loss (rfdetr.models.part_oks); detrpose_v2 has its own OKS loss on the pose stream.
+    part_oks_loss = (
+        has_keypoints
+        and getattr(args, "keypoint_decoder", "grouppose") != "detrpose_v2"
+        and getattr(args, "keypoint_part_oks_loss_coef", 0.0) > 0
+    )
     if has_keypoints:
         weight_dict["loss_keypoints_l1"] = getattr(args, "keypoint_l1_loss_coef", 0.0)
         weight_dict["loss_keypoints_findable"] = getattr(args, "keypoint_findable_loss_coef", 0.0)
         weight_dict["loss_keypoints_visible"] = getattr(args, "keypoint_visible_loss_coef", 0.0)
         weight_dict["loss_keypoints_nll"] = getattr(args, "keypoint_nll_loss_coef", 0.0)
+        if part_oks_loss:
+            weight_dict["loss_keypoints_oks"] = args.keypoint_part_oks_loss_coef
     if getattr(args, "keypoint_part_tokens", None):
         # Part scorer (rfdetr.models.part_tokens): its input is detached, so this loss trains the scorer alone and
         # its weight only scales that one layer's gradient.
@@ -1896,6 +1904,8 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
             keypoint_famo_lr=getattr(args, "keypoint_famo_lr", 0.025),
             keypoint_famo_gamma=getattr(args, "keypoint_famo_gamma", 0.01),
             part_unit_groups=part_unit_groups,
+            keypoint_part_oks_loss=part_oks_loss,
+            keypoint_oks_sigma_scale=getattr(args, "keypoint_oks_sigma_scale", None),
         )
     else:
         criterion = SetCriterion(
@@ -1916,6 +1926,8 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
             keypoint_famo_lr=getattr(args, "keypoint_famo_lr", 0.025),
             keypoint_famo_gamma=getattr(args, "keypoint_famo_gamma", 0.01),
             part_unit_groups=part_unit_groups,
+            keypoint_part_oks_loss=part_oks_loss,
+            keypoint_oks_sigma_scale=getattr(args, "keypoint_oks_sigma_scale", None),
         )
     criterion.to(device)
     postprocess = PostProcess(
