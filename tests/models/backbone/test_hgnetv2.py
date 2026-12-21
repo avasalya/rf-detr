@@ -131,9 +131,31 @@ class TestBackboneHGNetV2:
         assert [tuple(f.tensors.shape) for f in out] == [(1, 256, 16, 12), (1, 256, 8, 6), (1, 256, 4, 3)]
         assert [tuple(f.mask.shape) for f in out] == [(1, 16, 12), (1, 8, 6), (1, 4, 3)]
 
-    def test_dual_projector_is_refused(self) -> None:
-        with pytest.raises(ValueError, match="dual_projector"):
-            Backbone("hgnetv2_b4", projector_scale=LEVELS, load_dinov2_weights=False, dual_projector=True)
+    def test_second_projector_gives_one_p3_map(self) -> None:
+        backbone = Backbone(
+            "hgnetv2_b4",
+            projector_scale=LEVELS,
+            load_dinov2_weights=False,
+            dual_projector=True,
+            cross_attn_projector_scale=["P3"],
+        ).eval()
+        x = torch.randn(1, 3, 64, 64)
+        with torch.no_grad():
+            out, cross = backbone(NestedTensor(x, torch.zeros(1, 64, 64, dtype=torch.bool)))
+        assert cross is not None
+        assert [tuple(f.tensors.shape) for f in cross] == [(1, 256, 8, 8)]
+        # Starts as the identity: the LayerNorm of the hybrid encoder's normalised P3.
+        torch.testing.assert_close(cross[0].tensors, backbone.cross_attn_projector.norm(out[0].tensors))
+
+    def test_second_projector_on_another_level_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="P3 only"):
+            Backbone(
+                "hgnetv2_b4",
+                projector_scale=LEVELS,
+                load_dinov2_weights=False,
+                dual_projector=True,
+                cross_attn_projector_scale=["P4"],
+            )
 
     def test_param_groups_cover_the_encoder_at_one_lr(self) -> None:
         backbone = _backbone()

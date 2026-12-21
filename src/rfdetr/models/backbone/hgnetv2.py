@@ -50,6 +50,7 @@ __all__ = [
     "HGNETV2_ENCODER_PREFIX",
     "HGNetV2",
     "HybridEncoderProjector",
+    "HybridKeypointProjector",
     "hgnetv2_param_groups",
     "is_hgnetv2_encoder",
     "load_detrpose_weights",
@@ -588,6 +589,39 @@ class HybridEncoderProjector(nn.Module):
         """Return one ``(B, out_channels, H, W)`` map per level, highest resolution first."""
         outs = self.hybrid([x[i] for i in self.inputs])
         return [norm(out) for norm, out in zip(self.norms, outs)]
+
+
+class HybridKeypointProjector(nn.Module):
+    """Second projector of the HD model: the map the keypoint tokens and the keypoint fine map read.
+
+    Its input is the hybrid encoder's normalised P3 output; a 1x1 convolution and a channel LayerNorm give a map
+    of its own, the counterpart of the second projector (``dual_projector_kp_only``) of the DINOv2 models the decoder
+    is loaded from. Backbone alignment matches it to that second projector's map, and the hybrid encoder's levels to
+    the first one's, so each trained reader keeps the map it was trained on. The convolution starts as the identity:
+    before alignment the map is the hybrid encoder's P3.
+
+    Args:
+        channels: Decoder width (input and output channels).
+
+    Examples:
+        >>> head = HybridKeypointProjector(4)
+        >>> x = torch.randn(1, 4, 3, 3)
+        >>> out = head([x, x[..., :1, :1]])
+        >>> len(out), tuple(out[0].shape), bool(torch.equal(head.conv.weight[:, :, 0, 0], torch.eye(4)))
+        (1, (1, 4, 3, 3), True)
+    """
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.conv = nn.Conv2d(channels, channels, 1)
+        with torch.no_grad():
+            self.conv.weight.copy_(torch.eye(channels)[:, :, None, None])
+            self.conv.bias.zero_()
+        self.norm = cast(nn.Module, get_norm("LN", channels))
+
+    def forward(self, maps: list[Tensor]) -> list[Tensor]:
+        """Return ``[map]`` from the first (P3) of the hybrid encoder's normalised outputs."""
+        return [self.norm(self.conv(maps[0]))]
 
 
 def detrpose_state_parts(state: dict[str, Tensor]) -> tuple[dict[str, Tensor], dict[str, Tensor]]:

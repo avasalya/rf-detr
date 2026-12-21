@@ -42,6 +42,7 @@ from rfdetr.models.backbone.hgnetv2 import (
     HGNETV2_ENCODER_PREFIX,
     HGNetV2,
     HybridEncoderProjector,
+    HybridKeypointProjector,
     hgnetv2_level_to_stage,
     hgnetv2_param_groups,
     is_hgnetv2_encoder,
@@ -102,15 +103,16 @@ class Backbone(BackboneBase):
         assert sorted(cross_attn_scale) == list(cross_attn_scale), "cross_attn_projector_scale must be ascending."
         self.encoder: DinoV2 | DinoV3ConvNeXt | DinoV3ViT | HGNetV2
         self.projector: MultiScaleProjector | StageProjector | HybridEncoderProjector
-        self.cross_attn_projector: MultiScaleProjector | StageProjector | None
+        self.cross_attn_projector: MultiScaleProjector | StageProjector | HybridKeypointProjector | None
 
         if is_hgnetv2_encoder(name):
             # HGNetV2 + the DETRPose hybrid encoder as projector (P3/P4/P5 <- stages 1/2/3), see hgnetv2.py.
             # out_feature_indexes are HGNetV2 stage indices here. pretrained_encoder: a DETRPose checkpoint whose
             # backbone and hybrid encoder are loaded (the released DETRPose-L one); None = the weights come from an
-            # RF-DETR checkpoint.
-            if dual_projector:
-                raise ValueError("HGNetV2 backbone: dual_projector is not supported")
+            # RF-DETR checkpoint. dual_projector: a second map for the keypoint path (HybridKeypointProjector, on the
+            # hybrid encoder's P3), the counterpart of the DINOv2 models' second projector.
+            if dual_projector and list(cross_attn_scale) != ["P3"]:
+                raise ValueError(f"HGNetV2 backbone: the second projector gives P3 only, got {list(cross_attn_scale)}")
             needed = sorted({hgnetv2_level_to_stage(level) for level in self.projector_scale})
             out_stages = sorted(out_feature_indexes) if out_feature_indexes else needed
             missing = set(needed) - set(out_stages)
@@ -123,7 +125,7 @@ class Backbone(BackboneBase):
             self.projector = HybridEncoderProjector(
                 self.encoder._out_feature_channels, out_stages, list(self.projector_scale), out_channels
             )
-            self.cross_attn_projector = None
+            self.cross_attn_projector = HybridKeypointProjector(out_channels) if dual_projector else None
             if pretrained_encoder:
                 load_detrpose_weights(self.encoder, self.projector, pretrained_encoder)
             if freeze_encoder:
@@ -306,11 +308,15 @@ class Backbone(BackboneBase):
         cross_attn_out = None
         if self.cross_attn_projector is not None:
             cross_attn_out = []
-            cross_attn_feats = self.cross_attn_projector(raw_feats)
+            cross_attn_feats = self.cross_attn_projector(self._cross_attn_inputs(raw_feats, feats))
             for feat in cross_attn_feats:
                 cross_attn_out.append(NestedTensor(feat, self._level_mask(tensor_list, feat), no_padding))
 
         return out, cross_attn_out
+
+    def _cross_attn_inputs(self, raw_feats: list[Tensor], feats: list[Tensor]) -> list[Tensor]:
+        """Input of the second projector: the encoder's maps, or the first projector's (HGNetV2 keypoint map)."""
+        return feats if isinstance(self.cross_attn_projector, HybridKeypointProjector) else raw_feats
 
     def forward_export(self, tensors: Tensor) -> tuple[list[Tensor], list[Tensor], list[Tensor] | None]:
         raw_feats = self.encoder(tensors)
@@ -326,7 +332,7 @@ class Backbone(BackboneBase):
 
         cross_attn_feats = None
         if self.cross_attn_projector is not None:
-            cross_attn_feats = list(self.cross_attn_projector(raw_feats))
+            cross_attn_feats = list(self.cross_attn_projector(self._cross_attn_inputs(raw_feats, feats)))
 
         return out_feats, out_masks, cross_attn_feats
 

@@ -110,8 +110,9 @@ def _args(**train: Any) -> Any:
         resolution=IMAGE,
         projector_scale=["P3", "P4", "P5"],
         out_feature_indexes=[1, 2, 3],
-        dual_projector=False,
-        dual_projector_kp_only=False,
+        dual_projector=True,
+        dual_projector_kp_only=True,
+        cross_attn_projector_scale=["P3"],
         num_queries=NUM_QUERIES,
         num_select=NUM_QUERIES,
         group_detr=2,
@@ -193,6 +194,15 @@ class TestHDModel:
         assert layer.cross_attn.n_levels == 3
         assert layer.kp_cross_attn.n_levels == 1  # the keypoint tokens read the fine map
         assert model.keypoint_dn_label_embed is not None
+        assert model.backbone[0].cross_attn_projector is not None
+
+    def test_second_projector_needs_the_fine_map(self) -> None:
+        args = _args()
+        args.keypoint_fine_stride = 0
+        args.keypoint_part_regions = []
+        args.keypoint_part_tokens = []
+        with pytest.raises(ValueError, match="needs keypoint_fine_stride"):
+            build_model(args)
 
     def test_inference_has_no_denoising(self, hd_model_and_args: tuple[LWDETR, Any]) -> None:
         model, _ = hd_model_and_args
