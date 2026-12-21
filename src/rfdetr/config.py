@@ -40,6 +40,9 @@ EncoderName: TypeAlias = Literal[
     "dinov3_vit_small",
     "dinov3_vit_small_plus",
     "dinov3_vit_base",
+    # HGNetV2 + DETRPose hybrid encoder (COMET3D): out_feature_indexes are stage indices [1, 2, 3], projector_scale
+    # P3/P4/P5; patch_size * num_windows must be a multiple of 32; pretrained_encoder = a DETRPose checkpoint.
+    "hgnetv2_b4",
 ]
 #: Dataset layout selectable via ``TrainConfig.dataset_file``. The builder registry that resolves each name lives
 #: in ``rfdetr.datasets``; this alias is the single typed source of the accepted names.
@@ -850,6 +853,14 @@ class ModelConfig(BaseConfig):
     # tiles in 80% of the images with any, in 16 tiles in 94% (60% and 82% with 11 to 14 people).
     keypoint_part_token_tiles: int = Field(default=8, ge=1)
     keypoint_part_token_zoom: Literal[2, 3] = 2
+    # Part tokens: side of a tile in cells of the scored grid (DINOv2: tokens of patch 12, 4 = 48 px; HGNetV2: P3
+    # cells of stride 8). With HGNetV2, keypoint_part_tokens are the encoder stages (from 0, neighbouring) a zoomed
+    # tile runs through after the stem, and the tiles are scored on the projector's P3 map.
+    keypoint_part_token_tile: int = Field(default=4, ge=1)
+    # Two-stage proposals of every feature level start 0.05 x 0.05 (RF-DETR's size of level 0) instead of
+    # 0.05 x 2**level. Warm start of a multi-level model (HGNetV2 P3 / P4 / P5) from a single-level checkpoint: its
+    # encoder box head learned the 0.05 start, and every level holds the checkpoint's map after backbone alignment.
+    two_stage_one_proposal_size: bool = False
     # Part tokens: tiles placed at the score peaks without overlap in place of the fixed tile grid (the grid splits a
     # small face or hand over 4 tiles at the median on COCO-WholeBody val at 672 px).
     keypoint_part_token_centred: bool = False
@@ -903,6 +914,10 @@ class ModelConfig(BaseConfig):
     # DINOv3 encoders only: load the encoder's own hub weights even when pretrain_weights is set. Needed to warm-start
     # from a checkpoint with another backbone (its encoder and projector weights are dropped at load time).
     load_encoder_weights: bool = False
+    # HGNetV2 encoder: path of a DETRPose checkpoint whose backbone and hybrid encoder are loaded into the encoder and
+    # the projector (e.g. the released DETRPose-L COCO weights, detrpose_hgnetv2_l.pth). None = the encoder's weights
+    # come from pretrain_weights (or start random). Other encoders ignore it.
+    pretrained_encoder: str | None = None
     license: str = "Apache-2.0"
     model_name: str | None = Field(
         default=None,
@@ -921,7 +936,7 @@ class ModelConfig(BaseConfig):
         RF-DETR pads every batch and picks multi-scale sizes as multiples of ``patch_size * num_windows``.
         """
         block = self.patch_size * self.num_windows
-        if self.encoder.startswith("dinov3_convnext_") and block % 32:
+        if self.encoder.startswith(("dinov3_convnext_", "hgnetv2_")) and block % 32:
             raise ValueError(
                 f"DINOv3 ConvNeXt needs patch_size * num_windows to be a multiple of 32, got {block} "
                 f"(patch_size={self.patch_size}, num_windows={self.num_windows}). Use patch_size=32, num_windows=1."
@@ -976,9 +991,7 @@ class ModelConfig(BaseConfig):
         if self.keypoint_part_branch_tune_blocks is not None:
             blocks = self.keypoint_part_branch_tune_blocks
             if not blocks or len(set(blocks)) != len(blocks) or min(blocks) < 0:
-                raise ValueError(
-                    f"keypoint_part_branch_tune_blocks needs distinct block indices >= 0, got {blocks}."
-                )
+                raise ValueError(f"keypoint_part_branch_tune_blocks needs distinct block indices >= 0, got {blocks}.")
             if not (self.keypoint_part_branch and self.keypoint_part_anchors and self.keypoint_part_branch_freeze):
                 raise ValueError(
                     "keypoint_part_branch_tune_blocks needs keypoint_part_branch, keypoint_part_anchors and "
@@ -1588,6 +1601,12 @@ class TrainConfig(BaseConfig):
     # Per-part factor on keypoint_oks_sigmas in the OKS loss and matching cost only (never in evaluation), e.g.
     # {face: 0.5, lefthand: 0.5, righthand: 0.5}; parts: body, foot, face, lefthand, righthand.
     keypoint_oks_sigma_scale: dict[str, float] = Field(default_factory=dict)
+    # GroupPose contrastive keypoint denoising (rfdetr.models.keypoint_dn; training only): positive / negative pairs
+    # per image at most (DETRPose 20; 0 = off), label noise (DINO and DETRPose 0.5) and box noise (DINO 0.4,
+    # config/DINO/DINO_4scale.py). The keypoint noise is in OKS of keypoint_oks_sigmas x keypoint_oks_sigma_scale.
+    keypoint_dn_number: int = Field(default=0, ge=0)
+    keypoint_dn_label_noise_ratio: float = Field(default=0.5, ge=0.0, le=1.0)
+    keypoint_dn_box_noise_scale: float = Field(default=0.4, ge=0.0)
     # FAMO (NeurIPS'23) balancing of the five COCO-WholeBody parts: dynamic part shares (start = the shares of
     # keypoint_loss_weights) so a part whose loss stalls gains weight; needs 133 keypoint_loss_weights.
     keypoint_famo: bool = False

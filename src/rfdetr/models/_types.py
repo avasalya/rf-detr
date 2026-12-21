@@ -62,6 +62,8 @@ class BuilderArgs(Protocol):
     keypoint_part_tokens: list[int]
     keypoint_part_token_tiles: int
     keypoint_part_token_zoom: int
+    keypoint_part_token_tile: int
+    two_stage_one_proposal_size: bool
     keypoint_part_token_centred: bool
     keypoint_part_token_dam: bool
     keypoint_part_token_regions: list[list[int]]

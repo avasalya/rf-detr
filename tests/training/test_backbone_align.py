@@ -19,6 +19,7 @@ from rfdetr.config import RFDETRNanoConfig, TrainConfig
 from rfdetr.models import build_model
 from rfdetr.models.backbone.dinov2_with_windowed_attn import WindowedDinov2WithRegistersBackbone
 from rfdetr.training.backbone_align import (
+    _map_loss,
     backbone_align_loss,
     build_align_teacher,
     freeze_all_but_backbone,
@@ -157,6 +158,34 @@ class TestBackboneAlignLoss:
 
         with pytest.raises(ValueError, match="second projector"):
             backbone_align_loss(model, teacher, images())
+
+
+class TestSingleLevelTeacher:
+    """One teacher map (DINOv2 P4) against three student levels (HGNetV2 P3 / P4 / P5)."""
+
+    @staticmethod
+    def _maps(sizes: list[int], value: float) -> list[NestedTensor]:
+        """Constant maps of 5 channels on ``size`` x ``size`` grids.
+
+        Examples:
+            >>> [m.tensors.shape[-1] for m in TestSingleLevelTeacher._maps([8, 4], 1.0)]
+            [8, 4]
+        """
+        return [NestedTensor(torch.full((1, 5, size, size), value), None, True) for size in sizes]
+
+    def test_every_student_level_learns_the_teacher_map(self) -> None:
+        loss = _map_loss(self._maps([8, 4, 2], 1.0), self._maps([6], 3.0), "maps")
+
+        assert float(loss) == pytest.approx(3 * 4.0)
+
+    def test_zero_when_every_level_holds_the_teacher_map(self) -> None:
+        loss = _map_loss(self._maps([8, 4, 2], 3.0), self._maps([6], 3.0), "maps")
+
+        assert float(loss) == pytest.approx(0.0, abs=1e-6)
+
+    def test_two_teacher_levels_against_three_is_an_error(self) -> None:
+        with pytest.raises(ValueError, match="3 levels, the teacher's 2"):
+            _map_loss(self._maps([8, 4, 2], 1.0), self._maps([6, 3], 1.0), "maps")
 
 
 @pytest.fixture

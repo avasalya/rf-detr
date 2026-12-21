@@ -34,6 +34,7 @@ from rfdetr.config import ModelConfig
 from rfdetr.models.backbone.backbone import Backbone
 from rfdetr.models.backbone.dinov2 import DinoV2
 from rfdetr.models.lwdetr import LWDETR
+from rfdetr.models.ops.modules.ms_deform_attn import MSDeformAttn
 from rfdetr.utilities.logger import get_logger
 from rfdetr.utilities.state_dict import _ckpt_args_get, remap_projector_to_cross_attn, validate_checkpoint_compatibility
 
@@ -225,6 +226,89 @@ def drop_foreign_backbone(checkpoint_state: dict[str, Any], model_state: dict[st
     return True
 
 
+def inflate_deform_attn_levels(checkpoint_state: dict[str, Any], nn_model: torch.nn.Module) -> list[str]:
+    """Spread the per-level tensors of single-level deformable attentions over the model's levels (in place).
+
+    A checkpoint whose decoder read one feature level (the DINOv2 P4 map) has ``sampling_offsets`` and
+    ``attention_weights`` rows for one level; a model reading P3 / P4 / P5 needs rows for three. Each level gets a copy
+    of the trained rows, the inflation of "Quo Vadis, Action Recognition? A New Model and the Kinetics Dataset"
+    (https://arxiv.org/abs/1705.07750, 2-D weights repeated along the new axis). Equal attention logits split each
+    trained weight evenly over the levels (softmax over levels x points), so when every level holds the map the
+    checkpoint read (the aim of backbone alignment), the attention returns what it returned before. Sampling offsets
+    need no per-level scaling where the reference is a box (``lite_refpoint_refine`` with ``bbox_reparam``): the offset
+    is then relative to the box, not to the level's grid.
+
+    Args:
+        checkpoint_state: The checkpoint's ``"model"`` dict (mutated in place).
+        nn_model: The model; its ``MSDeformAttn`` modules give heads, levels and points.
+
+    Returns:
+        The checkpoint keys that were inflated.
+
+    Examples:
+        >>> attn = MSDeformAttn(8, n_levels=3, n_heads=2, n_points=2)
+        >>> model = torch.nn.ModuleDict({"attn": attn})
+        >>> one = MSDeformAttn(8, n_levels=1, n_heads=2, n_points=2)
+        >>> state = {f"attn.{k}": v for k, v in one.state_dict().items()}
+        >>> len(inflate_deform_attn_levels(state, model))
+        4
+        >>> state["attn.sampling_offsets.weight"].shape, state["attn.attention_weights.bias"].shape
+        (torch.Size([24, 8]), torch.Size([12]))
+    """
+    inflated: list[str] = []
+    for name, module in nn_model.named_modules():
+        if not isinstance(module, MSDeformAttn) or module.n_levels == 1:
+            continue
+        for param, per_level in (("sampling_offsets", 2 * module.n_points), ("attention_weights", module.n_points)):
+            for kind in ("weight", "bias"):
+                key = f"{name}.{param}.{kind}" if name else f"{param}.{kind}"
+                tensor = checkpoint_state.get(key)
+                if tensor is None or tensor.shape[0] != module.n_heads * per_level:
+                    continue
+                trailing = tuple(tensor.shape[1:])
+                levels = tensor.reshape(module.n_heads, 1, per_level, *trailing)
+                checkpoint_state[key] = (
+                    levels.expand(module.n_heads, module.n_levels, per_level, *trailing)
+                    .reshape(module.n_heads * module.n_levels * per_level, *trailing)
+                    .clone()
+                )
+                inflated.append(key)
+    if inflated:
+        logger.info("Deformable attention: %d single-level tensors spread over the model's levels", len(inflated))
+    return inflated
+
+
+def init_keypoint_dn_label_embed(nn_model: torch.nn.Module) -> bool:
+    """Start every row of the keypoint denoising label embedding at the mean of the model's trained query features.
+
+    The denoising queries (``rfdetr.models.keypoint_dn``) take their content from this embedding; the matching
+    queries take theirs from ``query_feat``. Started at that mean, a denoising query is an average matching query
+    placed at its noised person: the trained decoder reads it as it reads its own queries, with no random start.
+
+    Args:
+        nn_model: The model, after its checkpoint weights were loaded.
+
+    Returns:
+        True when the embedding was set (the model has one and has ``query_feat``).
+
+    Examples:
+        >>> model = torch.nn.Module()
+        >>> model.query_feat = torch.nn.Embedding(4, 2)
+        >>> _ = torch.nn.init.constant_(model.query_feat.weight, 3.0)
+        >>> model.keypoint_dn_label_embed = torch.nn.Embedding(2, 2)
+        >>> init_keypoint_dn_label_embed(model), model.keypoint_dn_label_embed.weight.tolist()
+        (True, [[3.0, 3.0], [3.0, 3.0]])
+    """
+    embed = getattr(nn_model, "keypoint_dn_label_embed", None)
+    query_feat = getattr(nn_model, "query_feat", None)
+    if embed is None or query_feat is None:
+        return False
+    with torch.no_grad():
+        embed.weight.copy_(query_feat.weight.mean(dim=0, keepdim=True).expand_as(embed.weight))
+    logger.info("Keypoint denoising: label embedding set to the mean of the trained query features")
+    return True
+
+
 # Part-region start from a part-anchor model with box output: (prefix in that checkpoint, prefix in this model).
 PART_REGION_INIT_MAP = (
     ("part_keypoint_embed.", "part_region_embed."),
@@ -235,7 +319,7 @@ PART_REGION_INIT_MAP = (
 
 
 def transplant_part_region_weights(nn_model: torch.nn.Module, source_state: dict[str, Tensor]) -> list[str]:
-    """Copy the part-region pieces of ``nn_model`` from the state of a part-anchor model with box output (in place).
+    """Copy the part-region pieces of ``nn_model`` from the state of a part-anchor or part-region model (in place).
 
     Copied (``PART_REGION_INIT_MAP``): the in-box head, the part-box positional query, the "no person" token and the
     keypoint fine map's image convolutions, each only where ``nn_model`` has it. The fine map's fusion is not copied:
@@ -247,7 +331,7 @@ def transplant_part_region_weights(nn_model: torch.nn.Module, source_state: dict
 
     Args:
         nn_model: A model with ``keypoint_part_regions``.
-        source_state: State dict of the part-anchor model.
+        source_state: State dict of the part-anchor model, or of a part-region model (same names as ``nn_model``).
 
     Returns:
         The keys of ``nn_model`` that were written.
@@ -271,6 +355,9 @@ def transplant_part_region_weights(nn_model: torch.nn.Module, source_state: dict
     state = nn_model.state_dict()
     written: dict[str, Tensor] = {}
     for source_prefix, prefix in PART_REGION_INIT_MAP:
+        # A part-region model as source (e.g. comet2d_part_regions_from_distill) holds the pieces under their own names.
+        if not any(key.startswith(source_prefix) for key in source_state):
+            source_prefix = prefix
         for key, value in state.items():
             if not key.startswith(prefix):
                 continue
@@ -655,6 +742,8 @@ def load_pretrain_weights(
 
     # Another backbone family (e.g. DINOv2 checkpoint -> DINOv3 ConvNeXt model): its patch size does not apply.
     foreign_backbone = drop_foreign_backbone(checkpoint["model"], nn_model.state_dict())
+    # Single-level checkpoint, multi-level model (HGNetV2 P3 / P4 / P5): spread the deformable attention's levels.
+    inflate_deform_attn_levels(checkpoint["model"], nn_model)
     validate_checkpoint_compatibility(checkpoint, mc, check_patch_size=not foreign_backbone)
 
     # Determine whether the user explicitly set num_classes on the ModelConfig.
@@ -855,6 +944,8 @@ def load_pretrain_weights(
     interpolate_position_embeddings(checkpoint["model"], mc.positional_encoding_size)
     remap_part_region_mix(checkpoint, nn_model)
     incompatible = nn_model.load_state_dict(checkpoint["model"], strict=False)
+    if "keypoint_dn_label_embed.weight" in incompatible.missing_keys:
+        init_keypoint_dn_label_embed(nn_model)
     # Part branch (keypoint_part_branch): a checkpoint of the original model has no branch weights, so the branch
     # starts as a copy of the keypoint path just loaded. A checkpoint that has only some of them is broken.
     # Part anchors (keypoint_part_anchors) add ``part_anchor_*`` weights: a checkpoint of a branch trained without
@@ -868,8 +959,7 @@ def load_pretrain_weights(
         unit_missing = [k for k in incompatible.missing_keys if is_unit(k)]
         if unit_missing:
             logger.info(
-                "load_pretrain_weights: part-unit weights are new to this checkpoint and keep their initial "
-                "values: %s",
+                "load_pretrain_weights: part-unit weights are new to this checkpoint and keep their initial values: %s",
                 unit_missing,
             )
         # Part fine map (keypoint_part_fine_stride) adds ``part_fine_*`` weights: new to every checkpoint trained

@@ -87,6 +87,25 @@ class TestTransplantPartRegionWeights:
                 model.part_region_embed.layers[layer].weight, source[f"part_keypoint_embed.layers.{layer}.weight"]
             )
 
+    def test_part_region_model_as_source_is_read_by_the_same_names(self) -> None:
+        """A part-region checkpoint (e.g. comet2d_part_regions_from_distill) holds the pieces under their own names."""
+        model = _target()
+        torch.manual_seed(3)
+        source = _Model("part_region_embed", "part_region").state_dict()
+
+        written = transplant_part_region_weights(model, source)
+
+        state = model.state_dict()
+        for key in (
+            "part_region_embed.layers.1.weight",
+            "transformer.decoder.part_region_pos_head.layers.0.weight",
+            "transformer.part_unit_no_person",
+            "transformer.kp_fine_map.stem.0.weight",
+        ):
+            assert key in written
+            torch.testing.assert_close(state[key], source[key])
+        assert not model.part_region_embed.layers[2].weight.any()
+
     def test_last_layers_start_at_zero(self) -> None:
         """The in-box head and the positional query add nothing at the start: the model is the loaded one."""
         model, source = _target(), _source()
@@ -108,9 +127,7 @@ class TestTransplantPartRegionWeights:
             state["transformer.decoder.part_region_pos_head.layers.0.weight"],
             source["transformer.decoder.part_anchor_pos_head.layers.0.weight"],
         )
-        torch.testing.assert_close(
-            state["transformer.part_unit_no_person"], source["transformer.part_unit_no_person"]
-        )
+        torch.testing.assert_close(state["transformer.part_unit_no_person"], source["transformer.part_unit_no_person"])
         torch.testing.assert_close(
             state["transformer.kp_fine_map.stem.0.weight"], source["transformer.kp_fine_map.stem.0.weight"]
         )

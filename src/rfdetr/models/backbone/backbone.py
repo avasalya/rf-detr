@@ -38,6 +38,15 @@ from rfdetr.models.backbone.dinov3_convnext import (
     level_to_stage,
 )
 from rfdetr.models.backbone.dinov3_vit import VIT_ENCODER_PREFIX, DinoV3ViT, is_dinov3_vit_encoder
+from rfdetr.models.backbone.hgnetv2 import (
+    HGNETV2_ENCODER_PREFIX,
+    HGNetV2,
+    HybridEncoderProjector,
+    hgnetv2_level_to_stage,
+    hgnetv2_param_groups,
+    is_hgnetv2_encoder,
+    load_detrpose_weights,
+)
 from rfdetr.models.backbone.projector import MultiScaleProjector
 from rfdetr.utilities.logger import get_logger
 from rfdetr.utilities.tensors import NestedTensor
@@ -91,9 +100,37 @@ class Backbone(BackboneBase):
         # The second projector may use its own levels (detrpose_v2: P3/P4/P5 for the pose stream only).
         cross_attn_scale = cross_attn_projector_scale or self.projector_scale
         assert sorted(cross_attn_scale) == list(cross_attn_scale), "cross_attn_projector_scale must be ascending."
-        self.encoder: DinoV2 | DinoV3ConvNeXt | DinoV3ViT
-        self.projector: MultiScaleProjector | StageProjector
+        self.encoder: DinoV2 | DinoV3ConvNeXt | DinoV3ViT | HGNetV2
+        self.projector: MultiScaleProjector | StageProjector | HybridEncoderProjector
         self.cross_attn_projector: MultiScaleProjector | StageProjector | None
+
+        if is_hgnetv2_encoder(name):
+            # HGNetV2 + the DETRPose hybrid encoder as projector (P3/P4/P5 <- stages 1/2/3), see hgnetv2.py.
+            # out_feature_indexes are HGNetV2 stage indices here. pretrained_encoder: a DETRPose checkpoint whose
+            # backbone and hybrid encoder are loaded (the released DETRPose-L one); None = the weights come from an
+            # RF-DETR checkpoint.
+            if dual_projector:
+                raise ValueError("HGNetV2 backbone: dual_projector is not supported")
+            needed = sorted({hgnetv2_level_to_stage(level) for level in self.projector_scale})
+            out_stages = sorted(out_feature_indexes) if out_feature_indexes else needed
+            missing = set(needed) - set(out_stages)
+            assert not missing, f"out_feature_indexes {out_stages} lack HGNetV2 stages {sorted(missing)}."
+            self.encoder = HGNetV2(
+                size=name[len(HGNETV2_ENCODER_PREFIX) :],
+                out_stages=out_stages,
+                gradient_checkpointing=gradient_checkpointing,
+            )
+            self.projector = HybridEncoderProjector(
+                self.encoder._out_feature_channels, out_stages, list(self.projector_scale), out_channels
+            )
+            self.cross_attn_projector = None
+            if pretrained_encoder:
+                load_detrpose_weights(self.encoder, self.projector, pretrained_encoder)
+            if freeze_encoder:
+                for param in self.encoder.parameters():
+                    param.requires_grad = False
+            self._export = False
+            return
 
         if is_convnext_encoder(name):
             # DINOv3 ConvNeXt: one stage per pyramid level (P3/P4/P5 <- stages 1/2/3), see dinov3_convnext.py.
@@ -296,6 +333,8 @@ class Backbone(BackboneBase):
     def get_named_param_lr_pairs(self, args: Any, prefix: str = "backbone.0") -> dict[str, dict[str, Any]]:
         if isinstance(self.encoder, DinoV3ConvNeXt):
             return convnext_param_groups(self.encoder, args, prefix=f"{prefix}.encoder")
+        if isinstance(self.encoder, HGNetV2):
+            return hgnetv2_param_groups(self.encoder, args, prefix=f"{prefix}.encoder")
         num_layers = args.out_feature_indexes[-1] + 1
         backbone_key = "backbone.0.encoder"
         named_param_lr_pairs = {}

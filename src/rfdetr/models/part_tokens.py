@@ -38,7 +38,7 @@ not changed.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -100,6 +100,23 @@ def part_token_targets(
                 region = result[image, y0 : y1 + 1, x0 : x1 + 1]
                 region[region >= 0] = 1.0
     return result
+
+
+class TileChoice(NamedTuple):
+    """The tiles of one forward: count, coarse features ``[B, K, t, t, D]``, pixels ``[B, K, t * p, t * p, 3]``,
+    centre token ``[B, K]`` (row, column), and their place: ``index`` ``[B, K]`` on the fixed grid of ``rows`` x
+    ``columns`` tiles, or ``top`` / ``left`` ``[B, K]`` (centred)."""
+
+    kept: int
+    coarse: Tensor
+    pixels: Tensor
+    centre_row: Tensor
+    centre_column: Tensor
+    index: Tensor | None
+    top: Tensor | None
+    left: Tensor | None
+    rows: int
+    columns: int
 
 
 class PartTokens(nn.Module):
@@ -217,7 +234,11 @@ class PartTokens(nn.Module):
         """
         self._dam = None
         self._dam_spec = (
-            int(grid_hw[0]), int(grid_hw[1]), int(tokens_per_query), keypoints.long(), int(groups),
+            int(grid_hw[0]),
+            int(grid_hw[1]),
+            int(tokens_per_query),
+            keypoints.long(),
+            int(groups),
             int(queries_per_group),
         )
 
@@ -372,6 +393,84 @@ class PartTokens(nn.Module):
         features = features.scatter_add(2, index, values)
         return features.reshape(batch, channels, height, width)
 
+    def _select(
+        self, grid: Tensor, scores: Tensor, images: Tensor, mask: Tensor | None, token_targets: Tensor | None
+    ) -> TileChoice:
+        """Pick the tiles: their coarse features, their pixels and where they lie (fixed grid or centred).
+
+        Args:
+            grid: ``[B, Hc, Wc, D]`` features the tiles are scored on.
+            scores: ``[B, Hc, Wc]`` scorer logits.
+            images: ``[B, 3, H, W]`` input images (``H = Hc * patch_size``).
+            mask: ``[B, H, W]`` padding mask, or ``None``.
+            token_targets: ``[B, Hc, Wc]`` scorer targets in training, else ``None``.
+        """
+        grid_h, grid_w = grid.shape[1], grid.shape[2]
+        padded = None if mask is None else mask[:, :: self.patch_size, :: self.patch_size][:, :grid_h, :grid_w]
+        tile = self.tile
+        if self.centred:
+            top, left = self._centred_tiles(scores, token_targets, padded)
+            pixels = self._windows(
+                images.permute(0, 2, 3, 1), top * self.patch_size, left * self.patch_size, tile * self.patch_size
+            )
+            return TileChoice(
+                top.shape[1],
+                self._windows(grid, top, left, tile),
+                pixels,
+                top + tile // 2,
+                left + tile // 2,
+                None,
+                top,
+                left,
+                0,
+                0,
+            )
+        rows, columns = grid_h // tile, grid_w // tile
+        crop = (slice(None), slice(0, rows * tile), slice(0, columns * tile))
+        tile_scores = F.avg_pool2d(scores.detach().sigmoid()[crop][:, None].float(), tile).flatten(1)
+        if token_targets is not None:
+            labelled = F.avg_pool2d(token_targets[crop][:, None].clamp(min=0).float(), tile).flatten(1)
+            tile_scores = tile_scores + labelled + (labelled > 0).float()
+        if padded is not None:
+            tile_scores = tile_scores - 10.0 * F.avg_pool2d(padded[crop][:, None].float(), tile).flatten(1)
+        kept = min(self.num_tiles, rows * columns)
+        index = tile_scores.topk(kept, dim=1).indices  # [B, K]
+        tile_row = torch.div(index, columns, rounding_mode="floor")
+        tile_column = index - tile_row * columns
+        return TileChoice(
+            kept,
+            self._tiles(grid, tile, index),
+            self._tiles(images.permute(0, 2, 3, 1), tile * self.patch_size, index),
+            tile_row * tile,
+            tile_column * tile,
+            index,
+            None,
+            None,
+            rows,
+            columns,
+        )
+
+    def _assemble(self, output: Tensor, chosen: TileChoice, batch: int, grid_h: int, grid_w: int) -> Tensor:
+        """The tiles' outputs ``[B * K, out_dim, side, side]`` resized to their fine-map cells and put in place.
+
+        Returns ``[B, out_dim, h, w]``, zero outside the kept tiles.
+        """
+        kept, cells = chosen.kept, self.cells
+        if output.shape[-1] != cells:
+            output = F.interpolate(output, size=(cells, cells), mode="bilinear", align_corners=False)
+        if self.centred:
+            assert chosen.top is not None and chosen.left is not None
+            return self._place(
+                output.reshape(batch, kept, self.out_dim, cells, cells), chosen.top, chosen.left, grid_h, grid_w
+            )
+        assert chosen.index is not None
+        rows, columns = chosen.rows, chosen.columns
+        output = output.reshape(batch, kept, self.out_dim * cells * cells)
+        features = output.new_zeros(batch, rows * columns, self.out_dim * cells * cells)
+        features = features.scatter(1, chosen.index[:, :, None].expand(-1, -1, output.shape[-1]), output)
+        features = features.reshape(batch, rows, columns, self.out_dim, cells, cells)
+        return features.permute(0, 3, 1, 4, 2, 5).reshape(batch, self.out_dim, rows * cells, columns * cells)
+
     def forward(
         self, images: Tensor, mask: Tensor | None = None, token_targets: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
@@ -407,34 +506,11 @@ class PartTokens(nn.Module):
         grid = grid.permute(0, 1, 3, 2, 4, 5).reshape(batch, grid_h, grid_w, dim)
 
         scores = self.scorer(grid.detach()).squeeze(-1)
-        padded = None if mask is None else mask[:, :: self.patch_size, :: self.patch_size][:, :grid_h, :grid_w]
+        chosen = self._select(grid, scores, images, mask, token_targets)
+        kept, coarse, pixels = chosen.kept, chosen.coarse, chosen.pixels
+        centre_row, centre_column = chosen.centre_row, chosen.centre_column
         tile = self.tile
         zoom = self.zoom
-        if self.centred:
-            top, left = self._centred_tiles(scores, token_targets, padded)
-            kept = top.shape[1]
-            coarse = self._windows(grid, top, left, tile)
-            pixels = self._windows(
-                images.permute(0, 2, 3, 1), top * self.patch_size, left * self.patch_size, tile * self.patch_size
-            )
-            centre_row, centre_column = top + tile // 2, left + tile // 2
-        else:
-            rows, columns = grid_h // tile, grid_w // tile
-            crop = (slice(None), slice(0, rows * tile), slice(0, columns * tile))
-            tile_scores = F.avg_pool2d(scores.detach().sigmoid()[crop][:, None].float(), tile).flatten(1)
-            if token_targets is not None:
-                labelled = F.avg_pool2d(token_targets[crop][:, None].clamp(min=0).float(), tile).flatten(1)
-                tile_scores = tile_scores + labelled + (labelled > 0).float()
-            if padded is not None:
-                tile_scores = tile_scores - 10.0 * F.avg_pool2d(padded[crop][:, None].float(), tile).flatten(1)
-            kept = min(self.num_tiles, rows * columns)
-            index = tile_scores.topk(kept, dim=1).indices  # [B, K]
-            coarse = self._tiles(grid, tile, index)
-            pixels = self._tiles(images.permute(0, 2, 3, 1), tile * self.patch_size, index)
-            tile_row = torch.div(index, columns, rounding_mode="floor")
-            tile_column = index - tile_row * columns
-            centre_row, centre_column = tile_row * tile, tile_column * tile
-
         # Fine tokens of a tile: its current tokens resized ``zoom`` x + the tile enlarged ``zoom`` x through the patch
         # embedding.
         coarse = coarse.reshape(batch * kept, tile, tile, dim).permute(0, 3, 1, 2)
@@ -459,15 +535,142 @@ class PartTokens(nn.Module):
         side = zoom * tile
         output = self.proj(self.norm(sequence[:, prefix_len:]))
         output = output.transpose(1, 2).reshape(batch * kept, self.out_dim, side, side)
-        cells = self.cells
-        if side != cells:
-            output = F.interpolate(output, size=(cells, cells), mode="bilinear", align_corners=False)
-        if self.centred:
-            placed = self._place(output.reshape(batch, kept, self.out_dim, cells, cells), top, left, grid_h, grid_w)
-            return placed, scores
-        output = output.reshape(batch, kept, self.out_dim * cells * cells)
-        features = output.new_zeros(batch, rows * columns, self.out_dim * cells * cells)
-        features = features.scatter(1, index[:, :, None].expand(-1, -1, output.shape[-1]), output)
-        features = features.reshape(batch, rows, columns, self.out_dim, cells, cells)
-        features = features.permute(0, 3, 1, 4, 2, 5).reshape(batch, self.out_dim, rows * cells, columns * cells)
-        return features, scores
+        return self._assemble(output, chosen, batch, grid_h, grid_w), scores
+
+
+class PartTokensCNN(PartTokens):
+    """Part tokens on a CNN encoder (HGNetV2): the zoomed tiles run the encoder's own stem and first stages.
+
+    The same design as :class:`PartTokens`, only the steps tied to a ViT change:
+
+    * scored grid: the projector's P3 map (stride 8, the decoder width), taken by a forward hook on its last
+      normalisation, in place of the tokens entering the first ViT block;
+    * tokens of a tile: the tile's pixels, enlarged ``zoom`` x, go through the encoder's stem and stages
+      ``blocks`` (from 0, neighbouring; a convolution runs on any crop size), with the encoder's own weights, in place
+      of the ViT patch embedding and blocks;
+    * output: a channel LayerNorm and a linear layer starting at zero map the last stage's channels to the decoder
+      width; resized to the tile's fine-map cells and added there, as in :class:`PartTokens`.
+
+    Args:
+        score_dim: Channels of the scored P3 map.
+        stage_dim: Channels of the last stage a tile runs through.
+        stage_stride: Stride of that stage's output on the zoomed tile.
+        out_dim: Width of the keypoint fine map.
+        blocks: Encoder stages a tile runs through after the stem (``[0, 1, 2]``).
+        grid_stride: Stride of the scored grid (8 for P3).
+        fine_stride: Stride of the keypoint fine map.
+        num_tiles: Tiles kept per image.
+        tile: Side of a tile in grid cells.
+        zoom: Enlargement of a tile before the stem.
+        centred: Place the tiles at the score peaks.
+        dam: Decoder attention map targets in training (see :class:`PartTokens`).
+
+    Raises:
+        ValueError: If ``blocks`` does not start at stage 0, or a zoomed tile is no whole number of the last stage's
+            cells.
+
+    Examples:
+        >>> module = PartTokensCNN(8, 16, 16, 4, [0, 1, 2], 8, 4, tile=2, zoom=2)
+        >>> module.cells, module.proj.weight.abs().sum().item()
+        (4, 0.0)
+    """
+
+    def __init__(
+        self,
+        score_dim: int,
+        stage_dim: int,
+        stage_stride: int,
+        out_dim: int,
+        blocks: list[int],
+        grid_stride: int,
+        fine_stride: int,
+        num_tiles: int = 8,
+        tile: int = 4,
+        zoom: int = 2,
+        centred: bool = False,
+        dam: bool = False,
+    ) -> None:
+        super().__init__(score_dim, out_dim, blocks, grid_stride, fine_stride, num_tiles, tile, zoom, centred, dam)
+        if self.blocks[0] != 0:
+            raise ValueError(f"part tokens (CNN): the stages must start at 0, got {blocks}")
+        if (zoom * tile * grid_stride) % stage_stride:
+            raise ValueError(
+                f"part tokens (CNN): a zoomed tile of {zoom * tile * grid_stride} px is no whole number of "
+                f"stride-{stage_stride} cells"
+            )
+        self.stage_stride = stage_stride
+        self.norm = nn.LayerNorm(stage_dim)
+        self.proj = nn.Linear(stage_dim, out_dim)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+
+    @classmethod
+    def for_backbone(
+        cls,
+        backbone: nn.Module,
+        out_dim: int,
+        blocks: list[int],
+        fine_stride: int,
+        **kwargs: Any,
+    ) -> PartTokensCNN:
+        """Build for an RF-DETR ``Backbone`` with an HGNetV2 encoder and the hybrid-encoder projector, and bind it.
+
+        Args:
+            backbone: The ``Backbone`` (``encoder``: HGNetV2 with ``stem`` / ``stages``; ``projector.norms[0]``: P3).
+            out_dim: Width of the keypoint fine map.
+            blocks: Encoder stages a tile runs through after the stem.
+            fine_stride: Stride of the keypoint fine map.
+            **kwargs: ``num_tiles``, ``tile``, ``zoom``, ``centred``, ``dam``.
+        """
+        encoder = backbone.encoder  # type: ignore[union-attr]
+        arch_channels = [int(stage.blocks[-1].aggregation[0].conv.out_channels) for stage in encoder.stages]
+        last = max(int(block) for block in blocks)
+        if last >= len(arch_channels):
+            raise ValueError(f"part tokens (CNN): the encoder builds {len(arch_channels)} stages, got {blocks}")
+        module = cls(
+            int(backbone.projector.norms[0].weight.shape[0]),  # type: ignore[union-attr,index]
+            arch_channels[last],
+            4 * 2**last,
+            out_dim,
+            blocks,
+            8,
+            fine_stride,
+            **kwargs,
+        )
+        module.bind(backbone)
+        return module
+
+    def bind(self, encoder: nn.Module) -> None:
+        """Attach to the ``Backbone``: keep its HGNetV2 encoder and hook the projector's P3 output."""
+        self._encoder = (encoder.encoder,)  # type: ignore[union-attr]
+        encoder.projector.norms[0].register_forward_hook(self._capture_map)  # type: ignore[union-attr,index]
+
+    def _capture_map(self, module: nn.Module, args: tuple[Any, ...], output: Tensor) -> None:
+        self._hidden = output
+
+    def forward(
+        self, images: Tensor, mask: Tensor | None = None, token_targets: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """Part-token features for the keypoint fine map, and the scorer's logits (see :meth:`PartTokens.forward`).
+
+        Raises:
+            RuntimeError: If the backbone has not run since the last call.
+        """
+        p3 = self._hidden
+        if p3 is None or not self._encoder:
+            raise RuntimeError("part tokens (CNN): no P3 map captured (bind the backbone and run it first)")
+        encoder = self._encoder[0]
+        batch = images.shape[0]
+        grid = p3.permute(0, 2, 3, 1)  # [B, Hc, Wc, C]
+        grid_h, grid_w = grid.shape[1], grid.shape[2]
+        scores = self.scorer(grid.detach()).squeeze(-1)
+        chosen = self._select(grid, scores, images, mask, token_targets)
+        side = self.tile * self.patch_size
+        pixels = chosen.pixels.reshape(batch * chosen.kept, side, side, 3).permute(0, 3, 1, 2)
+        pixels = F.interpolate(pixels, scale_factor=self.zoom, mode="bilinear", align_corners=False)
+        features = encoder.stem(pixels.to(dtype=encoder.stem.stem1.conv.weight.dtype))
+        for stage in self.blocks:
+            features = encoder.stages[stage](features)
+        self._hidden = None
+        output = self.proj(self.norm(features.permute(0, 2, 3, 1))).permute(0, 3, 1, 2)
+        return self._assemble(output.to(p3.dtype), chosen, batch, grid_h, grid_w), scores

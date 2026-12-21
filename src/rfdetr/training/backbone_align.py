@@ -144,17 +144,23 @@ def freeze_all_but_backbone(model: nn.Module) -> int:
 def _map_loss(student: list[NestedTensor], teacher: list[NestedTensor], name: str) -> Tensor:
     """L2 loss between two lists of feature maps, the teacher's resized to the student's grid.
 
+    A single-level teacher (the DINOv2 P4 map) and a multi-level student (HGNetV2 P3 / P4 / P5): every student level
+    learns the teacher's map resized to its own grid. The decoder's cross-attention, inflated from one level to
+    several (``rfdetr.models.weights.inflate_deform_attn_levels``), then reads at every level what it read before.
+
     Args:
         student: Feature maps of the student, one per level.
-        teacher: Feature maps of the teacher, one per level.
+        teacher: Feature maps of the teacher, one per level, or one map for every student level.
         name: Name of the map list, for error messages.
 
     Returns:
         Sum over the levels of the mean squared difference.
 
     Raises:
-        ValueError: If the two lists differ in length or channel count.
+        ValueError: If the two lists differ in length (and the teacher has more than one level) or channel count.
     """
+    if len(teacher) == 1 and len(student) > 1:
+        teacher = teacher * len(student)
     if len(student) != len(teacher):
         raise ValueError(f"Backbone alignment: {name} has {len(student)} levels, the teacher's {len(teacher)}")
     loss = student[0].tensors.new_zeros((), dtype=torch.float32)
@@ -166,7 +172,8 @@ def _map_loss(student: list[NestedTensor], teacher: list[NestedTensor], name: st
                 f"Backbone alignment: {name} has {source.shape[1]} channels, the teacher's {target.shape[1]}"
             )
         if target.shape[-2:] != source.shape[-2:]:
-            # Antialiased: the teacher's finer grid (patch 12) is averaged onto the student's (patch 16), not sampled.
+            # Antialiased: a finer teacher grid (patch 12) is averaged onto a coarser student grid (patch 16,
+            # stride 32), not sampled; onto a finer one (stride 8) this is plain bilinear upsampling.
             target = F.interpolate(target, size=source.shape[-2:], mode="bilinear", align_corners=False, antialias=True)
         loss = loss + F.mse_loss(source, target)
     return loss

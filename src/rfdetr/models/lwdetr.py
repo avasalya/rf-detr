@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 from rfdetr.models._defaults import MODEL_DEFAULTS, ModelDefaults
 from rfdetr.models._types import BuilderArgs
 from rfdetr.models.backbone import Joiner, build_backbone
+from rfdetr.models.backbone.hgnetv2 import HGNetV2
 
 # Backward-compat re-exports: loss functions that used to live in this module
 from rfdetr.models.criterion import (  # noqa: F401 — backward compat
@@ -51,11 +52,13 @@ from rfdetr.models.criterion import (  # noqa: F401 — backward compat
     sigmoid_varifocal_loss,
 )
 from rfdetr.models.heads.segmentation import SegmentationHead
+from rfdetr.models.keypoint_dn import KeypointDNQueries, build_keypoint_dn
 from rfdetr.models.matcher import build_matcher
 from rfdetr.models.math import MLP
+from rfdetr.models.part_oks import scaled_oks_sigmas
+from rfdetr.models.part_tokens import PartTokens, PartTokensCNN, part_token_targets
+from rfdetr.models.part_units import PartUnits, build_part_units, strip_part_only
 from rfdetr.models.postprocess import PostProcess
-from rfdetr.models.part_tokens import PartTokens, part_token_targets
-from rfdetr.models.part_units import PartUnits, build_part_units
 from rfdetr.models.transformer import Transformer, build_transformer, part_anchor_boxes
 from rfdetr.utilities.logger import get_logger
 from rfdetr.utilities.tensors import NestedTensor, nested_tensor_from_tensor_list
@@ -177,9 +180,14 @@ class LWDETR(nn.Module):
         keypoint_part_tokens: list[int] | None = None,
         keypoint_part_token_tiles: int = 8,
         keypoint_part_token_zoom: int = 2,
+        keypoint_part_token_tile: int = 4,
         keypoint_part_token_centred: bool = False,
         keypoint_part_token_dam: bool = False,
         keypoint_part_token_regions: list[list[int]] | None = None,
+        keypoint_dn_number: int = 0,
+        keypoint_dn_label_noise_ratio: float = 0.5,
+        keypoint_dn_box_noise_scale: float = 0.4,
+        keypoint_dn_sigmas: list[float] | None = None,
     ) -> None:
         """Initializes the model.
 
@@ -363,21 +371,37 @@ class LWDETR(nn.Module):
         if keypoint_part_tokens:
             if not (self.keypoint_part_regions and self.keypoint_fine_stride):
                 raise ValueError("keypoint_part_tokens needs keypoint_part_regions and keypoint_fine_stride")
-            encoder = getattr(getattr(self.backbone[0], "encoder", None), "encoder", None)
-            if not hasattr(encoder, "embeddings") or not hasattr(getattr(encoder, "config", None), "num_windows"):
-                raise ValueError("keypoint_part_tokens needs a windowed DINOv2 encoder")
-            self.part_tokens = PartTokens(
-                int(encoder.config.hidden_size),
-                int(self.transformer.d_model),
-                list(keypoint_part_tokens),
-                int(encoder.config.patch_size),
-                self.keypoint_fine_stride,
-                num_tiles=int(keypoint_part_token_tiles),
-                zoom=int(keypoint_part_token_zoom),
-                centred=bool(keypoint_part_token_centred),
-                dam=bool(keypoint_part_token_dam),
-            )
-            self.part_tokens.bind(encoder)
+            backbone_module = self.backbone[0]
+            if isinstance(getattr(backbone_module, "encoder", None), HGNetV2):
+                # HGNetV2: zoomed tiles run the encoder's own stem and first stages (PartTokensCNN).
+                self.part_tokens = PartTokensCNN.for_backbone(
+                    backbone_module,
+                    int(self.transformer.d_model),
+                    list(keypoint_part_tokens),
+                    self.keypoint_fine_stride,
+                    num_tiles=int(keypoint_part_token_tiles),
+                    tile=int(keypoint_part_token_tile),
+                    zoom=int(keypoint_part_token_zoom),
+                    centred=bool(keypoint_part_token_centred),
+                    dam=bool(keypoint_part_token_dam),
+                )
+            else:
+                encoder = getattr(getattr(backbone_module, "encoder", None), "encoder", None)
+                if not hasattr(encoder, "embeddings") or not hasattr(getattr(encoder, "config", None), "num_windows"):
+                    raise ValueError("keypoint_part_tokens needs a windowed DINOv2 or an HGNetV2 encoder")
+                self.part_tokens = PartTokens(
+                    int(encoder.config.hidden_size),
+                    int(self.transformer.d_model),
+                    list(keypoint_part_tokens),
+                    int(encoder.config.patch_size),
+                    self.keypoint_fine_stride,
+                    num_tiles=int(keypoint_part_token_tiles),
+                    tile=int(keypoint_part_token_tile),
+                    zoom=int(keypoint_part_token_zoom),
+                    centred=bool(keypoint_part_token_centred),
+                    dam=bool(keypoint_part_token_dam),
+                )
+                self.part_tokens.bind(encoder)
             # The part regions the scorer is trained on (keypoint_part_token_regions; empty = every part region).
             self.part_token_regions = [(int(start), int(end)) for start, end in (keypoint_part_token_regions or [])]
             if not set(self.part_token_regions) <= set(self.keypoint_part_regions):
@@ -419,6 +443,39 @@ class LWDETR(nn.Module):
             # Share the keypoint head with the decoder for per-layer reference refinement. ``object.__setattr__``
             # keeps it out of the decoder's ``_modules`` so no duplicate state-dict keys are created.
             object.__setattr__(self.transformer.decoder, "_keypoint_head", self.keypoint_embed)
+
+        # Contrastive keypoint denoising (training only, rfdetr.models.keypoint_dn): the denoising queries' content
+        # is the embedding of their (noised) label. It starts at zero; a loaded checkpoint without it sets every row
+        # to the mean of the trained query features (rfdetr.models.weights.init_keypoint_dn_label_embed).
+        self.keypoint_dn_number = int(keypoint_dn_number)
+        self.keypoint_dn_label_noise_ratio = float(keypoint_dn_label_noise_ratio)
+        self.keypoint_dn_box_noise_scale = float(keypoint_dn_box_noise_scale)
+        self.keypoint_dn_label_embed: nn.Embedding | None = None
+        self.keypoint_dn_sigmas: Tensor | None
+        self.register_buffer(
+            "keypoint_dn_sigmas",
+            torch.tensor(keypoint_dn_sigmas, dtype=torch.float32)
+            if keypoint_dn_number > 0 and keypoint_dn_sigmas
+            else None,
+            persistent=False,
+        )
+        if self.keypoint_dn_number > 0:
+            if not (
+                self.use_grouppose_keypoints
+                and self.keypoint_decoder == "grouppose"
+                and two_stage
+                and bbox_reparam
+                and hasattr(self.transformer, "keypoint_query_initializer")
+            ):
+                raise ValueError("keypoint_dn_number needs GroupPose keypoints with two_stage and bbox_reparam")
+            if self.keypoint_part_anchors or self.keypoint_part_branch:
+                raise ValueError("keypoint_dn_number does not support keypoint_part_anchors / keypoint_part_branch")
+            if any(getattr(layer, "inter_instance_kp_attn", False) for layer in self.transformer.decoder.layers):
+                raise ValueError("keypoint_dn_number does not support inter_instance_kp_attn")
+            if self.keypoint_dn_sigmas is None:
+                raise ValueError("keypoint_dn_number needs keypoint_oks_sigmas")
+            self.keypoint_dn_label_embed = nn.Embedding(num_classes, int(self.transformer.d_model))
+            nn.init.zeros_(self.keypoint_dn_label_embed.weight)
 
         self._kp_active_mask: Tensor
         self.register_buffer("_kp_active_mask", self._create_kp_active_mask(self.num_keypoints_per_class))
@@ -613,9 +670,7 @@ class LWDETR(nn.Module):
         base = torch.where(self._part_region_layer_route(keypoint_hs), base, base.detach())
         return keypoints, match_keypoints, self._decode_keypoint_delta(base, ref_unsigmoid, None)
 
-    def _part_region_unit_outputs(
-        self, unit_tokens: list[Tensor | None], units: PartUnits
-    ) -> dict[str, Any] | None:
+    def _part_region_unit_outputs(self, unit_tokens: list[Tensor | None], units: PartUnits) -> dict[str, Any] | None:
         """Part units with part regions: per-layer keypoints of the valid units, with their targets.
 
         ``unit_tokens`` holds, per part, the decoder's keypoint tokens ``[L, B, M, K_part, C]``. The layers after the
@@ -1118,9 +1173,9 @@ class LWDETR(nn.Module):
             )
             if self.part_tokens.dam and part_score_targets is not None:
                 # Training: the decoder's face / hand keypoint tokens report where they sample (pop_dam below).
-                part_keypoints = torch.cat(
-                    [torch.arange(start, end) for start, end in self.part_token_regions]
-                ).to(samples.tensors.device)
+                part_keypoints = torch.cat([torch.arange(start, end) for start, end in self.part_token_regions]).to(
+                    samples.tensors.device
+                )
                 self.part_tokens.start_dam(
                     tuple(part_score_targets.shape[-2:]),
                     max(self.num_keypoints_per_class),
@@ -1129,6 +1184,17 @@ class LWDETR(nn.Module):
                     self.num_queries + int(getattr(self.transformer, "num_registers", 0)),
                 )
 
+        keypoint_dn = self._keypoint_dn_queries(targets) if self.training else None
+        if keypoint_dn is not None:
+            assert self.keypoint_dn_label_embed is not None
+            content = self.keypoint_dn_label_embed(keypoint_dn.labels.clamp(min=0))
+            content = content * (keypoint_dn.labels >= 0)[..., None].to(content.dtype)
+            transformer_kwargs["keypoint_dn"] = (
+                content,
+                keypoint_dn.boxes,
+                keypoint_dn.keypoints,
+                keypoint_dn.attn_mask,
+            )
         transformer_outputs = self.transformer(
             srcs,
             masks,
@@ -1195,8 +1261,8 @@ class LWDETR(nn.Module):
 
                 original_delta = None
                 if self.keypoint_part_anchors and self.part_branch_route:
-                    outputs_keypoints, score_keypoints, match_keypoints, base_keypoints = (
-                        self._part_anchor_keypoints(keypoint_hs, ref_unsigmoid)
+                    outputs_keypoints, score_keypoints, match_keypoints, base_keypoints = self._part_anchor_keypoints(
+                        keypoint_hs, ref_unsigmoid
                     )
                 elif self.keypoint_part_regions:
                     # Part regions: the transformer's entry 7 holds the box every keypoint token read.
@@ -1264,6 +1330,13 @@ class LWDETR(nn.Module):
                 if self.training:
                     out.update(self._detrpose_v2_training_outputs(pose_out, pose_valid))
 
+        if keypoint_dn is not None:
+            dn_raw = self.transformer.pop_dn_outputs()
+            if dn_raw is None:
+                raise RuntimeError("keypoint denoising: the transformer returned no denoising pass")
+            out["dn_outputs"] = self._keypoint_dn_outputs(*dn_raw)
+            out["dn_meta"] = {"indices": keypoint_dn.indices, "num_groups": keypoint_dn.num_groups}
+
         if self.two_stage:
             assert self.transformer.enc_out_class_embed is not None
             if cls_ts is not None:
@@ -1320,6 +1393,64 @@ class LWDETR(nn.Module):
                 if keypoints_enc is not None:
                     out["pred_keypoints"] = keypoints_enc
 
+        return out
+
+    def _keypoint_dn_queries(self, targets: list[dict[str, Tensor]] | None) -> KeypointDNQueries | None:
+        """The batch's contrastive keypoint denoising queries (training with ``keypoint_dn_number``), else ``None``.
+
+        Part-only instances (face / hand crops without a person label) are no people: they get no denoising query,
+        as they take no part in matching.
+        """
+        if self.keypoint_dn_number <= 0 or targets is None or self.keypoint_dn_sigmas is None:
+            return None
+        parts = self.keypoint_part_anchors or self.keypoint_part_regions
+        people = strip_part_only(targets, parts) if self.keypoint_part_anchor_units and parts else targets
+        return build_keypoint_dn(
+            people,
+            int(max(self.num_keypoints_per_class)),
+            self.keypoint_dn_sigmas,
+            dn_number=self.keypoint_dn_number,
+            label_noise_ratio=self.keypoint_dn_label_noise_ratio,
+            box_noise_scale=self.keypoint_dn_box_noise_scale,
+            num_classes=int(self.class_embed.out_features),
+        )
+
+    def _keypoint_dn_outputs(
+        self, hs: Tensor, ref_unsigmoid: Tensor, keypoint_hs: Tensor, frames: Tensor | None
+    ) -> dict[str, Any]:
+        """Head outputs of the denoising pass, per decoder layer, in the layout of the matching queries' outputs.
+
+        The same heads as the matching queries (box, class with the keypoints' class term, keypoints; part regions:
+        the region-corrected keypoints and the base keypoints with their own loss).
+        """
+        outputs_coord_delta = self.bbox_embed(hs)
+        outputs_coord = torch.cat(
+            [
+                outputs_coord_delta[..., :2] * ref_unsigmoid[..., 2:] + ref_unsigmoid[..., :2],
+                outputs_coord_delta[..., 2:].exp() * ref_unsigmoid[..., 2:],
+            ],
+            dim=-1,
+        )
+        outputs_class = self.class_embed(hs)
+        base_keypoints = None
+        if self.keypoint_part_regions:
+            if frames is None:
+                raise ValueError("keypoint denoising with part regions needs the region frames")
+            outputs_keypoints, _, base_keypoints = self._part_region_keypoints(keypoint_hs, ref_unsigmoid, frames)
+        else:
+            delta, _ = self._keypoint_head_delta(keypoint_hs)
+            outputs_keypoints = self._decode_keypoint_delta(delta, ref_unsigmoid, None)
+        outputs_class = outputs_class + self._aggregate_keypoint_class_logits(outputs_keypoints)
+        out: dict[str, Any] = {
+            "pred_logits": outputs_class[-1],
+            "pred_boxes": outputs_coord[-1],
+            "pred_keypoints": outputs_keypoints[-1],
+            "aux_outputs": self._set_aux_loss(outputs_class, outputs_coord, None, outputs_keypoints),
+        }
+        if base_keypoints is not None:
+            out["pred_keypoints_base"] = base_keypoints[-1]
+            for aux, layer_keypoints in zip(out["aux_outputs"], base_keypoints[:-1]):
+                aux["pred_keypoints_base"] = layer_keypoints
         return out
 
     @staticmethod
@@ -1805,9 +1936,18 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         keypoint_part_tokens=getattr(args, "keypoint_part_tokens", None),
         keypoint_part_token_tiles=getattr(args, "keypoint_part_token_tiles", 8),
         keypoint_part_token_zoom=getattr(args, "keypoint_part_token_zoom", 2),
+        keypoint_part_token_tile=getattr(args, "keypoint_part_token_tile", 4),
         keypoint_part_token_centred=getattr(args, "keypoint_part_token_centred", False),
         keypoint_part_token_dam=getattr(args, "keypoint_part_token_dam", False),
         keypoint_part_token_regions=getattr(args, "keypoint_part_token_regions", None),
+        keypoint_dn_number=getattr(args, "keypoint_dn_number", 0),
+        keypoint_dn_label_noise_ratio=getattr(args, "keypoint_dn_label_noise_ratio", 0.5),
+        keypoint_dn_box_noise_scale=getattr(args, "keypoint_dn_box_noise_scale", 0.4),
+        keypoint_dn_sigmas=(
+            scaled_oks_sigmas(args.keypoint_oks_sigmas, getattr(args, "keypoint_oks_sigma_scale", None))
+            if getattr(args, "keypoint_dn_number", 0) > 0 and getattr(args, "keypoint_oks_sigmas", None)
+            else None
+        ),
         keypoint_part_anchor_units=getattr(args, "keypoint_part_anchor_units", False),
         keypoint_part_anchor_noise=getattr(args, "keypoint_part_anchor_noise", 0.4),
         keypoint_part_anchor_box_output=getattr(args, "keypoint_part_anchor_box_output", False),
@@ -1852,6 +1992,19 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
         # keypoint loss (keypoint_l1_loss_coef); OKS and VFL are added on the pose stream.
         weight_dict["loss_pose_oks"] = getattr(args, "keypoint_oks_loss_coef", 4.0)
         weight_dict["loss_pose_vfl"] = getattr(args, "keypoint_vfl_loss_coef", 2.0)
+    # Keypoint denoising (rfdetr.models.keypoint_dn): the class, box and keypoint losses of the denoising queries,
+    # last layer and every auxiliary layer, at the matching losses' weights (DINO).
+    dn_weight_dict: dict[str, float] = {}
+    if getattr(args, "keypoint_dn_number", 0) > 0:
+        dn_base = {
+            k: v
+            for k, v in weight_dict.items()
+            if k.startswith(("loss_ce", "loss_bbox", "loss_giou", "loss_keypoints"))
+        }
+        dn_weight_dict.update({k + "_dn": v for k, v in dn_base.items()})
+        if args.aux_loss:
+            for i in range(args.dec_layers - 1):
+                dn_weight_dict.update({k + f"_dn_{i}": v for k, v in dn_base.items()})
     # TODO this is a hack
     if args.aux_loss:
         aux_weight_dict = {}
@@ -1860,6 +2013,7 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
         if args.two_stage:
             aux_weight_dict.update({k + "_enc": v for k, v in weight_dict.items()})
         weight_dict.update(aux_weight_dict)
+    weight_dict.update(dn_weight_dict)
     if pose_stream:
         # Pre head (layer 0) and CDN terms are added once, not per layer.
         weight_dict["loss_pose_oks_pre"] = weight_dict["loss_pose_oks"]
