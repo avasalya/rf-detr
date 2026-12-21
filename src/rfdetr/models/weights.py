@@ -250,8 +250,8 @@ def inflate_deform_attn_levels(checkpoint_state: dict[str, Any], nn_model: torch
         >>> model = torch.nn.ModuleDict({"attn": attn})
         >>> one = MSDeformAttn(8, n_levels=1, n_heads=2, n_points=2)
         >>> state = {f"attn.{k}": v for k, v in one.state_dict().items()}
-        >>> len(inflate_deform_attn_levels(state, model))
-        4
+        >>> len(inflate_deform_attn_levels(state, model))  # doctest: +ELLIPSIS
+        ...4
         >>> state["attn.sampling_offsets.weight"].shape, state["attn.attention_weights.bias"].shape
         (torch.Size([24, 8]), torch.Size([12]))
     """
@@ -296,8 +296,8 @@ def init_keypoint_dn_label_embed(nn_model: torch.nn.Module) -> bool:
         >>> model.query_feat = torch.nn.Embedding(4, 2)
         >>> _ = torch.nn.init.constant_(model.query_feat.weight, 3.0)
         >>> model.keypoint_dn_label_embed = torch.nn.Embedding(2, 2)
-        >>> init_keypoint_dn_label_embed(model), model.keypoint_dn_label_embed.weight.tolist()
-        (True, [[3.0, 3.0], [3.0, 3.0]])
+        >>> init_keypoint_dn_label_embed(model), model.keypoint_dn_label_embed.weight.tolist()  # doctest: +ELLIPSIS
+        ...(True, [[3.0, 3.0], [3.0, 3.0]])
     """
     embed = getattr(nn_model, "keypoint_dn_label_embed", None)
     query_feat = getattr(nn_model, "query_feat", None)

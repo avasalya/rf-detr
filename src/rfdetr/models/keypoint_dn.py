@@ -74,7 +74,7 @@ def oks_distance(oks: Tensor, sigmas: Tensor, area: Tensor) -> Tensor:
 
     Examples:
         >>> d = oks_distance(torch.tensor([[1.0, math.exp(-0.5)]]), torch.tensor([0.1, 0.1]), torch.tensor([25.0]))
-        >>> [round(v, 4) for v in d[0].tolist()]
+        >>> [round(v, 4) + 0.0 for v in d[0].tolist()]  # + 0.0 turns a -0.0 into 0.0
         [0.0, 1.0]
     """
     variance = (2 * sigmas) ** 2
