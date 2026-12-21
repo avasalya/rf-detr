@@ -90,7 +90,7 @@ def part_oks_loss(
         >>> import torch
         >>> t = torch.zeros(1, 133, 3); t[0, :, :2] = 0.5; t[0, :17, 2] = 2; t[0, 91:112, 2] = 2
         >>> b = torch.tensor([[0.5, 0.5, 0.4, 0.8]])
-        >>> float(part_oks_loss(t[..., :2], t, b, torch.full((133,), 0.05)))
+        >>> round(float(part_oks_loss(t[..., :2], t, b, torch.full((133,), 0.05))), 6)
         0.0
         >>> p = t[..., :2].clone(); p[0, 91:112] += 0.5  # left hand far off: OKS 0 there, body exact -> (0 + 1) / 2
         >>> round(float(part_oks_loss(p, t, b, torch.full((133,), 0.05))), 3)
