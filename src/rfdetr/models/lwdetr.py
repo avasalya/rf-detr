@@ -1949,7 +1949,7 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         keypoint_dn_label_noise_ratio=getattr(args, "keypoint_dn_label_noise_ratio", 0.5),
         keypoint_dn_box_noise_scale=getattr(args, "keypoint_dn_box_noise_scale", 0.4),
         keypoint_dn_sigmas=(
-            scaled_oks_sigmas(args.keypoint_oks_sigmas, getattr(args, "keypoint_oks_sigma_scale", None))
+            scaled_oks_sigmas(getattr(args, "keypoint_oks_sigmas"), getattr(args, "keypoint_oks_sigma_scale", None))
             if getattr(args, "keypoint_dn_number", 0) > 0 and getattr(args, "keypoint_oks_sigmas", None)
             else None
         ),
@@ -1986,7 +1986,7 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
         weight_dict["loss_keypoints_visible"] = getattr(args, "keypoint_visible_loss_coef", 0.0)
         weight_dict["loss_keypoints_nll"] = getattr(args, "keypoint_nll_loss_coef", 0.0)
         if part_oks_loss:
-            weight_dict["loss_keypoints_oks"] = args.keypoint_part_oks_loss_coef
+            weight_dict["loss_keypoints_oks"] = getattr(args, "keypoint_part_oks_loss_coef")
     if getattr(args, "keypoint_part_tokens", None):
         # Part scorer (rfdetr.models.part_tokens): its input is detached, so this loss trains the scorer alone and
         # its weight only scales that one layer's gradient.

@@ -163,7 +163,7 @@ class TestBackboneHGNetV2:
         groups = backbone.get_named_param_lr_pairs(args)
         expected = {f"backbone.0.encoder.{n}" for n, p in backbone.encoder.named_parameters() if p.requires_grad}
         assert set(groups) == expected
-        assert {g["lr"] for g in groups.values()} == {pytest.approx(0.5)}
+        assert all(g["lr"] == pytest.approx(0.5) for g in groups.values())
 
     def test_freeze_encoder_keeps_the_projector_trainable(self) -> None:
         backbone = Backbone("hgnetv2_b4", projector_scale=LEVELS, load_dinov2_weights=False, freeze_encoder=True)

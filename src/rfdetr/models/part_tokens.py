@@ -623,7 +623,7 @@ class PartTokensCNN(PartTokens):
             **kwargs: ``num_tiles``, ``tile``, ``zoom``, ``centred``, ``dam``.
         """
         encoder = backbone.encoder  # type: ignore[union-attr]
-        arch_channels = [int(stage.blocks[-1].aggregation[0].conv.out_channels) for stage in encoder.stages]
+        arch_channels = [int(stage.blocks[-1].aggregation[-1].conv.out_channels) for stage in encoder.stages]
         last = max(int(block) for block in blocks)
         if last >= len(arch_channels):
             raise ValueError(f"part tokens (CNN): the encoder builds {len(arch_channels)} stages, got {blocks}")

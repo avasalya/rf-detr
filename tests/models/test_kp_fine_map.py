@@ -217,10 +217,11 @@ class TestTransformerKeypointFineMap:
                 8, keypoint_part_branch=True, keypoint_part_anchors=PART_ANCHORS, keypoint_part_fine_stride=8
             )
 
-    def test_needs_one_level(self) -> None:
-        """The fine map replaces a single feature level."""
-        with pytest.raises(ValueError, match="single feature level"):
-            _transformer(8, num_feature_levels=2)
+    def test_keypoint_tokens_read_one_map_with_several_levels(self) -> None:
+        """With several feature levels (HGNetV2 P3 / P4 / P5) the keypoint tokens still read the one fine map."""
+        layer = _transformer(8, num_feature_levels=2).decoder.layers[0]
+        assert layer.cross_attn.n_levels == 2
+        assert layer.kp_cross_attn.n_levels == 1
 
     def test_needs_the_grouppose_decoder(self) -> None:
         """Without the GroupPose keypoint blocks nothing would read the fine map."""

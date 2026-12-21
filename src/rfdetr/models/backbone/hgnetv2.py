@@ -104,6 +104,11 @@ def hgnetv2_level_to_stage(level: str) -> int:
 class FrozenBatchNorm2d(nn.Module):
     """Batch norm with fixed statistics and affine parameters (DETR / torchvision; DETRPose ``freeze_norm``)."""
 
+    weight: Tensor
+    bias: Tensor
+    running_mean: Tensor
+    running_var: Tensor
+
     def __init__(self, num_features: int, eps: float = 1e-5) -> None:
         super().__init__()
         self.register_buffer("weight", torch.ones(num_features))
@@ -124,7 +129,7 @@ class FrozenBatchNorm2d(nn.Module):
         error_msgs: list[str],
     ) -> None:
         state_dict.pop(prefix + "num_batches_tracked", None)
-        super()._load_from_state_dict(
+        super()._load_from_state_dict(  # type: ignore[no-untyped-call]
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
 
@@ -186,20 +191,12 @@ class StemBlock(nn.Module):
         return cast(Tensor, self.stem4(self.stem3(x)))
 
 
-class EseModule(nn.Module):
-    """Effective squeeze-excitation: channel gate from the global mean."""
-
-    def __init__(self, chs: int) -> None:
-        super().__init__()
-        self.conv = nn.Conv2d(chs, chs, kernel_size=1, stride=1, padding=0)
-
-    def forward(self, x: Tensor) -> Tensor:
-        """Gate the channels."""
-        return x * self.conv(x.mean((2, 3), keepdim=True)).sigmoid()
-
-
 class HGBlock(nn.Module):
-    """HGNetV2 block: a chain of convolutions whose outputs are all concatenated, then aggregated (ESE)."""
+    """HGNetV2 block: a chain of convolutions whose outputs are all concatenated, then aggregated.
+
+    Aggregation ``se`` (the default of DETRPose's ``HG_Stage``, which its HGNetv2 does not override): a 1x1
+    convolution to half the output channels, then one to the output channels, both with batch norm and ReLU.
+    """
 
     def __init__(
         self,
@@ -222,7 +219,8 @@ class HGBlock(nn.Module):
             ]
         )
         self.aggregation = nn.Sequential(
-            ConvBNAct(in_chs + layer_num * mid_chs, out_chs, kernel_size=1), EseModule(out_chs)
+            ConvBNAct(in_chs + layer_num * mid_chs, out_chs // 2, kernel_size=1),
+            ConvBNAct(out_chs // 2, out_chs, kernel_size=1),
         )
 
     def forward(self, x: Tensor) -> Tensor:
@@ -233,7 +231,7 @@ class HGBlock(nn.Module):
             x = layer(x)
             outputs.append(x)
         x = self.aggregation(torch.cat(outputs, dim=1))
-        return x + identity if self.residual else x
+        return cast(Tensor, x + identity) if self.residual else x
 
 
 class HGStage(nn.Module):
@@ -692,7 +690,7 @@ def hgnetv2_param_groups(encoder: HGNetV2, args: Any, prefix: str) -> dict[str, 
 
     DETRPose-L trains its whole HGNetV2 at one LR (1e-5, a tenth of the rest; configs/detrpose/detrpose_hgnetv2_l.py)
     with one weight decay. Here that LR is ``lr_encoder * lr_component_decay ** 2``, the encoder LR rule of the other
-    RF-DETR encoders. With frozen batch norm the encoder's trainable tensors are its convolutions and ESE biases.
+    RF-DETR encoders. With frozen batch norm the encoder's trainable tensors are its convolutions.
 
     Args:
         encoder: The HGNetV2 encoder.
