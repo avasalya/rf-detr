@@ -932,3 +932,29 @@ def test_trainer_resume_with_accumulation_continues_combined_update(
     assert int(callback._average_model.n_averaged) == 2
     assert optimizer.ema_update_step == 2
     assert all(torch.isfinite(parameter).all() for parameter in callback._average_model.module.parameters())
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_combined_update_keeps_fixed_buffer_bit_identical() -> None:
+    """The combined kernels leave a fixed float buffer (a frozen batch norm's statistics) exact in the EMA."""
+    torch.manual_seed(3)
+    model = nn.Linear(8, 8).cuda()
+    model.register_buffer("frozen_scale", torch.rand(256, device="cuda") * 1000)
+    ema = AveragedModel(model, device=torch.device("cuda"), use_buffers=True)
+    optimizer = FusedAdamWEMA(
+        [{"params": list(model.parameters()), "lr": 1e-3, "weight_decay": 0.0}],
+        named_parameters=dict(model.named_parameters()),
+        model_buffers=dict(model.named_buffers()),
+        max_grad_norm=1.0,
+        ema_decay=0.9998,
+        ema_tau=0,
+    )
+    optimizer.attach_ema_model(ema)
+    for _ in range(500):
+        for parameter in model.parameters():
+            parameter.grad = torch.randn_like(parameter)
+        optimizer.step()
+    torch.cuda.synchronize()
+
+    assert torch.equal(ema.module.frozen_scale, model.frozen_scale)

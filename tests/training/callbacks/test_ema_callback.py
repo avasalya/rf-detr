@@ -1078,3 +1078,50 @@ class TestSuppressTestSwap:
 
         weight = pl_module.model.weight.detach()
         assert torch.allclose(weight, torch.full_like(weight, 7.0))
+
+
+class _FrozenBufferModule(nn.Module):
+    """Linear layer next to a fixed float buffer (as a frozen batch norm's statistics)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.model = nn.Linear(4, 2)
+        self.register_buffer("frozen_scale", torch.rand(64) * 1000)
+
+    @property
+    def device(self) -> torch.device:
+        """Device of the parameters.
+
+        Examples:
+            >>> _FrozenBufferModule().device.type
+            'cpu'
+        """
+        return next(self.parameters()).device
+
+
+class TestFrozenTensorsStayExact:
+    """A tensor that never changes in the model keeps its exact value in the EMA, on every update path."""
+
+    @pytest.mark.parametrize("path", ["multi_avg_fn", "avg_fn"])
+    def test_fixed_buffer_bit_identical_after_many_updates(self, path: str) -> None:
+        """2000 updates at decay 0.9998 leave a fixed buffer bit-identical while the parameters move."""
+        torch.manual_seed(7)
+        model = _FrozenBufferModule()
+        callback = RFDETREMACallback(decay=0.9998, tau=0)
+        kwargs = {"multi_avg_fn": callback._multi_avg_fn} if path == "multi_avg_fn" else {"avg_fn": callback._avg_fn}
+        ema = AveragedModel(model=model, use_buffers=True, **kwargs)
+        for _ in range(2000):
+            with torch.no_grad():
+                model.model.weight.add_(torch.randn_like(model.model.weight) * 0.01)
+            ema.update_parameters(model)
+
+        assert torch.equal(ema.module.frozen_scale, model.frozen_scale)
+        assert not torch.equal(ema.module.model.weight, model.model.weight)
+
+    def test_changed_tensor_moves_by_one_minus_decay(self) -> None:
+        """A tensor that differs from the model's moves by ``(1 - decay) * (model - ema)``."""
+        callback = RFDETREMACallback(decay=0.9, tau=0)
+        averaged = torch.zeros(4)
+        callback._multi_avg_fn([averaged], [torch.ones(4)], 0)
+
+        torch.testing.assert_close(averaged, torch.full((4,), 0.1))

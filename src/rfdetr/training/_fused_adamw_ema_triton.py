@@ -94,7 +94,9 @@ def fused_adamw_ema_kernel(
     denominator = libdevice.sqrt(second_moment) / libdevice.sqrt(bias_correction2) + epsilon
     parameter = parameter - (lr / bias_correction1) * first_moment / denominator
     averaged = tl.load(ema + offsets, mask=mask)
-    averaged = libdevice.fma(parameter, 1.0 - ema_decay, averaged * ema_decay)
+    # ema + (1 - decay) * (value - ema): a value equal to the EMA leaves it bit-identical (frozen tensors);
+    # ema * decay + value * (1 - decay) would move it by rounding at every step.
+    averaged = libdevice.fma(parameter - averaged, 1.0 - ema_decay, averaged)
 
     tl.store(param + offsets, parameter, mask=mask)
     tl.store(exp_avg + offsets, first_moment, mask=mask)
@@ -123,4 +125,4 @@ def ema_only_kernel(
     ema = tl.load(ema_ptrs + tensor_id).to(tl.pointer_type(tl.float32))
     value = tl.load(source + offsets, mask=mask)
     averaged = tl.load(ema + offsets, mask=mask)
-    tl.store(ema + offsets, libdevice.fma(value, 1.0 - ema_decay, averaged * ema_decay), mask=mask)
+    tl.store(ema + offsets, libdevice.fma(value - averaged, 1.0 - ema_decay, averaged), mask=mask)
