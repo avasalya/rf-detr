@@ -20,6 +20,7 @@ from rfdetr.models import build_model
 from rfdetr.models.backbone.dinov2_with_windowed_attn import WindowedDinov2WithRegistersBackbone
 from rfdetr.training.backbone_align import (
     _map_losses,
+    _worst_token_losses,
     backbone_align_loss,
     backbone_align_terms,
     build_align_teacher,
@@ -151,7 +152,7 @@ class TestBackboneAlignLoss:
 
         loss = backbone_align_loss(model, teacher, images())
 
-        assert float(loss) == pytest.approx(1.0, rel=1e-5)
+        assert float(loss) == pytest.approx(2.0, rel=1e-5)  # keypoint map: mean 1 + worst token 1
 
     def test_each_map_has_its_own_term(self) -> None:
         model = stand_in_model(4)
@@ -162,9 +163,10 @@ class TestBackboneAlignLoss:
 
         terms = backbone_align_terms(model, teacher, images())
 
-        assert sorted(terms) == ["box_0", "keypoint_0"]
+        assert sorted(terms) == ["box_0", "box_0_worst", "keypoint_0", "keypoint_0_worst"]
         assert float(terms["box_0"]) == pytest.approx(0.0, abs=1e-6)
         assert float(terms["keypoint_0"]) == pytest.approx(1.0, rel=1e-5)
+        assert float(terms["keypoint_0_worst"]) == pytest.approx(1.0, rel=1e-5)
 
     def test_second_projector_on_one_side_only_is_an_error(self) -> None:
         model = stand_in_model(4, second=True)
@@ -196,6 +198,27 @@ class TestSingleLevelTeacher:
         losses = _map_losses(self._maps([8, 4, 2], 3.0), self._maps([6], 3.0), "maps")
 
         assert [float(loss) for loss in losses] == pytest.approx([0.0, 0.0, 0.0], abs=1e-6)
+
+    def test_worst_token_term_sees_one_wrong_token(self) -> None:
+        # Job 276993: 9 wrong tokens of 24,336 left the mean near 0 and broke every proposal.
+        student = self._maps([16], 3.0)
+        student[0].tensors[0, :, 0, 15] += 2.0  # one corner token off by 2 in every channel
+
+        mean = _map_losses(student, self._maps([16], 3.0), "maps")
+        worst = _worst_token_losses(student, self._maps([16], 3.0), "maps")
+
+        assert float(mean[0]) == pytest.approx(4.0 / 256, rel=1e-5)
+        assert float(worst[0]) == pytest.approx(4.0, rel=1e-5)
+
+    def test_worst_token_term_skips_padding(self) -> None:
+        student = self._maps([4], 1.0)
+        student[0].tensors[0, :, 3, 3] = 9.0
+        student[0].mask = torch.zeros(1, 4, 4, dtype=torch.bool)
+        student[0].mask[0, 3, 3] = True
+
+        worst = _worst_token_losses(student, self._maps([4], 1.0), "maps")
+
+        assert float(worst[0]) == pytest.approx(0.0, abs=1e-6)
 
     def test_two_teacher_levels_against_three_is_an_error(self) -> None:
         with pytest.raises(ValueError, match="3 levels, the teacher's 2"):

@@ -8,7 +8,8 @@
 A checkpoint's decoder and heads were trained on the maps of that checkpoint's backbone. When the model gets another
 encoder (``rfdetr.models.weights.drop_foreign_backbone``), the new encoder and the fresh projectors can first be
 trained to reproduce those maps, with the old backbone as a frozen teacher and a plain L2 loss between the maps (the
-hint loss of "FitNets: Hints for Thin Deep Nets", https://arxiv.org/abs/1412.6550). No decoder runs and no label is
+hint loss of "FitNets: Hints for Thin Deep Nets", https://arxiv.org/abs/1412.6550), plus the error of the worst token
+of each map (a few wrong tokens are enough to break the frozen two-stage head). No decoder runs and no label is
 used in such a step; the decoder, the heads and every other part outside the backbone stay frozen, so a validation of
 the whole model shows how well the trained decoder reads the new maps.
 
@@ -141,12 +142,49 @@ def freeze_all_but_backbone(model: nn.Module) -> int:
     return trainable
 
 
-def _map_losses(student: list[NestedTensor], teacher: list[NestedTensor], name: str) -> list[Tensor]:
-    """L2 losses between two lists of feature maps, one per student level, the teacher's resized to the student's grid.
+def _paired_maps(
+    student: list[NestedTensor], teacher: list[NestedTensor], name: str
+) -> list[tuple[Tensor, Tensor, Tensor | None]]:
+    """Pair each student level with the teacher map it learns, the teacher's resized to the student's grid.
 
     A single-level teacher (the DINOv2 P4 map) and a multi-level student (HGNetV2 P3 / P4 / P5): every student level
     learns the teacher's map resized to its own grid. The decoder's cross-attention, inflated from one level to
     several (``rfdetr.models.weights.inflate_deform_attn_levels``), then reads at every level what it read before.
+
+    Args:
+        student: Feature maps of the student, one per level.
+        teacher: Feature maps of the teacher, one per level, or one map for every student level.
+        name: Name of the map list, for error messages.
+
+    Returns:
+        Per student level: its map (float), the teacher's map on the same grid (float) and the student's padding mask
+        (``True`` = padding) or ``None``.
+
+    Raises:
+        ValueError: If the two lists differ in length (and the teacher has more than one level) or channel count.
+    """
+    if len(teacher) == 1 and len(student) > 1:
+        teacher = teacher * len(student)
+    if len(student) != len(teacher):
+        raise ValueError(f"Backbone alignment: {name} has {len(student)} levels, the teacher's {len(teacher)}")
+    pairs = []
+    for student_map, teacher_map in zip(student, teacher):
+        source = student_map.tensors.float()
+        target = teacher_map.tensors.float()
+        if source.shape[1] != target.shape[1]:
+            raise ValueError(
+                f"Backbone alignment: {name} has {source.shape[1]} channels, the teacher's {target.shape[1]}"
+            )
+        if target.shape[-2:] != source.shape[-2:]:
+            # Antialiased: a finer teacher grid (patch 12) is averaged onto a coarser student grid (patch 16,
+            # stride 32), not sampled; onto a finer one (stride 8) this is plain bilinear upsampling.
+            target = F.interpolate(target, size=source.shape[-2:], mode="bilinear", align_corners=False, antialias=True)
+        pairs.append((source, target, student_map.mask))
+    return pairs
+
+
+def _map_losses(student: list[NestedTensor], teacher: list[NestedTensor], name: str) -> list[Tensor]:
+    """L2 losses between two lists of feature maps, one per student level (see :func:`_paired_maps`).
 
     Args:
         student: Feature maps of the student, one per level.
@@ -159,23 +197,35 @@ def _map_losses(student: list[NestedTensor], teacher: list[NestedTensor], name: 
     Raises:
         ValueError: If the two lists differ in length (and the teacher has more than one level) or channel count.
     """
-    if len(teacher) == 1 and len(student) > 1:
-        teacher = teacher * len(student)
-    if len(student) != len(teacher):
-        raise ValueError(f"Backbone alignment: {name} has {len(student)} levels, the teacher's {len(teacher)}")
+    return [F.mse_loss(source, target) for source, target, _ in _paired_maps(student, teacher, name)]
+
+
+def _worst_token_losses(student: list[NestedTensor], teacher: list[NestedTensor], name: str) -> list[Tensor]:
+    """Squared error of the worst token of each student level (mean over channels, max over the image, batch mean).
+
+    The mean over all tokens hides a few wrong ones: job 276993 (HGNetV2-B4 aligned to ref 1272, 10,446 steps) ended
+    with a mean error of 0.006 per level while a 3 x 3 patch in the top-right corner had 0.37 (student token norm 9
+    against the teacher's 3.3). Those 9 of 24,336 P3 tokens added 0.0001 to the mean, so nothing pulled them back,
+    but the frozen two-stage head picked its proposals there and every query started in that corner (whole-body AP
+    0.00). This term costs each level its worst token's error, so one wrong token costs as much as all tokens wrong.
+
+    Args:
+        student: Feature maps of the student, one per level.
+        teacher: Feature maps of the teacher, one per level, or one map for every student level.
+        name: Name of the map list, for error messages.
+
+    Returns:
+        The worst token's squared difference of each student level, averaged over the batch; padding is skipped.
+
+    Raises:
+        ValueError: If the two lists differ in length (and the teacher has more than one level) or channel count.
+    """
     losses = []
-    for student_map, teacher_map in zip(student, teacher):
-        source = student_map.tensors.float()
-        target = teacher_map.tensors.float()
-        if source.shape[1] != target.shape[1]:
-            raise ValueError(
-                f"Backbone alignment: {name} has {source.shape[1]} channels, the teacher's {target.shape[1]}"
-            )
-        if target.shape[-2:] != source.shape[-2:]:
-            # Antialiased: a finer teacher grid (patch 12) is averaged onto a coarser student grid (patch 16,
-            # stride 32), not sampled; onto a finer one (stride 8) this is plain bilinear upsampling.
-            target = F.interpolate(target, size=source.shape[-2:], mode="bilinear", align_corners=False, antialias=True)
-        losses.append(F.mse_loss(source, target))
+    for source, target, mask in _paired_maps(student, teacher, name):
+        error = (source - target).pow(2).mean(dim=1)
+        if mask is not None:
+            error = error.masked_fill(mask, 0.0)
+        losses.append(error.flatten(1).max(dim=1).values.mean())
     return losses
 
 
@@ -183,8 +233,8 @@ def backbone_align_terms(model: nn.Module, teacher: Joiner, samples: NestedTenso
     """Per-map losses of one alignment step: the student's backbone maps against the frozen teacher's, same images.
 
     Both projector outputs are matched: the maps the decoder reads (``box_<level>``) and, when the model has a second
-    projector, the maps the keypoint stream reads (``keypoint_<level>``), level 0 = the finest. Only the backbones
-    run.
+    projector, the maps the keypoint stream reads (``keypoint_<level>``), level 0 = the finest. Each map has a mean
+    term and a worst-token term (``<map>_worst``, :func:`_worst_token_losses`). Only the backbones run.
 
     Args:
         model: The model being aligned (``model.backbone[0]`` is its encoder with the projectors).
@@ -202,10 +252,14 @@ def backbone_align_terms(model: nn.Module, teacher: Joiner, samples: NestedTenso
     student_maps, student_cross = cast(Any, model).backbone[0](samples)
     if (student_cross is None) != (teacher_cross is None):
         raise ValueError("Backbone alignment: student and teacher must both have a second projector, or neither")
-    terms = {f"box_{i}": loss for i, loss in enumerate(_map_losses(student_maps, teacher_maps, "the projector map"))}
+    terms: dict[str, Tensor] = {}
+    pyramids = [("box", student_maps, teacher_maps, "the projector map")]
     if student_cross is not None and teacher_cross is not None:
-        cross = _map_losses(student_cross, teacher_cross, "the second projector map")
-        terms.update({f"keypoint_{i}": loss for i, loss in enumerate(cross)})
+        pyramids.append(("keypoint", student_cross, teacher_cross, "the second projector map"))
+    for key, student_list, teacher_list, name in pyramids:
+        terms.update({f"{key}_{i}": loss for i, loss in enumerate(_map_losses(student_list, teacher_list, name))})
+        worst = _worst_token_losses(student_list, teacher_list, name)
+        terms.update({f"{key}_{i}_worst": loss for i, loss in enumerate(worst)})
     return terms
 
 
