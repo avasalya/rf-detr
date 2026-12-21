@@ -401,7 +401,12 @@ class TestSimplifiedHDModel:
         model.eval()
         projector = model.backbone[0].cross_attn_projector
         generator = torch.Generator().manual_seed(7)
+        # The keypoint head's last layer starts at zero (keypoints = reference points, whatever the tokens hold): give
+        # it random weights so the keypoints show what the tokens read.
+        head = model.keypoint_embed.layers[-1]
+        head_saved = (head.weight.clone(), head.bias.clone())
         with torch.no_grad():
+            head.weight.copy_(0.1 * torch.randn(head.weight.shape, generator=generator))
             before = model(_samples())["pred_keypoints"]
             saved = [conv.weight.clone() for conv in projector.convs]
             for conv in projector.convs:
@@ -410,6 +415,8 @@ class TestSimplifiedHDModel:
             after = model(_samples())["pred_keypoints"]
             for conv, weight in zip(projector.convs, saved):
                 conv.weight.copy_(weight)
+            head.weight.copy_(head_saved[0])
+            head.bias.copy_(head_saved[1])
         assert not torch.allclose(after, before)
 
     def test_training_step(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
