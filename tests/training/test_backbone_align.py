@@ -19,8 +19,9 @@ from rfdetr.config import RFDETRNanoConfig, TrainConfig
 from rfdetr.models import build_model
 from rfdetr.models.backbone.dinov2_with_windowed_attn import WindowedDinov2WithRegistersBackbone
 from rfdetr.training.backbone_align import (
-    _map_loss,
+    _map_losses,
     backbone_align_loss,
+    backbone_align_terms,
     build_align_teacher,
     freeze_all_but_backbone,
     teacher_backbone_state,
@@ -152,6 +153,19 @@ class TestBackboneAlignLoss:
 
         assert float(loss) == pytest.approx(1.0, rel=1e-5)
 
+    def test_each_map_has_its_own_term(self) -> None:
+        model = stand_in_model(4)
+        teacher = stand_in_model(4)["backbone"]
+        teacher.load_state_dict(model["backbone"].state_dict())
+        with torch.no_grad():
+            teacher[0].cross_attn_projector.bias.add_(1.0)
+
+        terms = backbone_align_terms(model, teacher, images())
+
+        assert sorted(terms) == ["box_0", "keypoint_0"]
+        assert float(terms["box_0"]) == pytest.approx(0.0, abs=1e-6)
+        assert float(terms["keypoint_0"]) == pytest.approx(1.0, rel=1e-5)
+
     def test_second_projector_on_one_side_only_is_an_error(self) -> None:
         model = stand_in_model(4, second=True)
         teacher = stand_in_model(4, second=False)["backbone"]
@@ -174,18 +188,18 @@ class TestSingleLevelTeacher:
         return [NestedTensor(torch.full((1, 5, size, size), value), None, True) for size in sizes]
 
     def test_every_student_level_learns_the_teacher_map(self) -> None:
-        loss = _map_loss(self._maps([8, 4, 2], 1.0), self._maps([6], 3.0), "maps")
+        losses = _map_losses(self._maps([8, 4, 2], 1.0), self._maps([6], 3.0), "maps")
 
-        assert float(loss) == pytest.approx(3 * 4.0)
+        assert [float(loss) for loss in losses] == pytest.approx([4.0, 4.0, 4.0])
 
     def test_zero_when_every_level_holds_the_teacher_map(self) -> None:
-        loss = _map_loss(self._maps([8, 4, 2], 3.0), self._maps([6], 3.0), "maps")
+        losses = _map_losses(self._maps([8, 4, 2], 3.0), self._maps([6], 3.0), "maps")
 
-        assert float(loss) == pytest.approx(0.0, abs=1e-6)
+        assert [float(loss) for loss in losses] == pytest.approx([0.0, 0.0, 0.0], abs=1e-6)
 
     def test_two_teacher_levels_against_three_is_an_error(self) -> None:
         with pytest.raises(ValueError, match="3 levels, the teacher's 2"):
-            _map_loss(self._maps([8, 4, 2], 1.0), self._maps([6, 3], 1.0), "maps")
+            _map_losses(self._maps([8, 4, 2], 1.0), self._maps([6, 3], 1.0), "maps")
 
 
 @pytest.fixture

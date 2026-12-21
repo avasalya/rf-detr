@@ -8,6 +8,7 @@ proposal size), part tokens on HGNetV2, and the keypoint denoising pass end to e
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,18 +18,31 @@ from torch import nn
 from rfdetr._namespace import _namespace_from_configs
 from rfdetr.config import RFDETRKeypointPreviewConfig, TrainConfig
 from rfdetr.models import build_model
-from rfdetr.models.backbone.hgnetv2 import HGNetV2
+from rfdetr.models.backbone.dinov2_with_windowed_attn import WindowedDinov2WithRegistersBackbone
+from rfdetr.models.backbone.hgnetv2 import HGNetV2, HybridKeypointProjector
 from rfdetr.models.lwdetr import LWDETR, build_criterion_and_postprocessors
 from rfdetr.models.ops.modules.ms_deform_attn import MSDeformAttn
 from rfdetr.models.part_tokens import PartTokensCNN
 from rfdetr.models.transformer import gen_encoder_output_proposals
-from rfdetr.models.weights import inflate_deform_attn_levels
+from rfdetr.models.weights import inflate_deform_attn_levels, load_pretrain_weights
+from rfdetr.training.backbone_align import backbone_align_loss, build_align_teacher, freeze_all_but_backbone
 from rfdetr.utilities.tensors import nested_tensor_from_tensor_list
 
 IMAGE = 128
 NUM_KEYPOINTS = 17
 NUM_QUERIES = 6
 PART_REGIONS = [[5, 11], [11, 17]]
+# Model settings in which the ref model's backbone (DINOv2-S windowed, one level, two projectors) differs.
+TEACHER = dict(
+    encoder="dinov2_windowed_small",
+    patch_size=12,
+    num_windows=2,
+    positional_encoding_size=8,
+    projector_scale=["P4"],
+    out_feature_indexes=[3, 6, 9, 12],
+    cross_attn_projector_scale=None,
+    pretrained_encoder=None,
+)
 
 
 class TestInflateDeformAttnLevels:
@@ -97,15 +111,15 @@ class TestOneProposalSize:
         assert proposals[0, [0, 4], 2].tolist() == pytest.approx(expected)
 
 
-def _args(**train: Any) -> Any:
-    """Builder namespace of a small HD keypoint model: HGNetV2-B4 + hybrid encoder (P3 / P4 / P5), stride-4 fine map,
-    part regions, part tokens on stages 0-2, one proposal size; ``train`` overrides the train config.
+def _model_config(**model: Any) -> RFDETRKeypointPreviewConfig:
+    """Model config of a small HD keypoint model: HGNetV2-B4 + hybrid encoder (P3 / P4 / P5), stride-4 fine map,
+    part regions, part tokens on stages 0-2, one proposal size; ``model`` overrides it.
 
     Examples:
-        >>> _args().encoder, _args(keypoint_dn_number=4).keypoint_dn_number
-        ('hgnetv2_b4', 4)
+        >>> _model_config().encoder, _model_config(keypoint_fine_stride=0).keypoint_fine_stride
+        ('hgnetv2_b4', 0)
     """
-    model_config = RFDETRKeypointPreviewConfig(
+    settings: dict[str, Any] = dict(
         encoder="hgnetv2_b4",
         patch_size=32,
         num_windows=1,
@@ -126,8 +140,28 @@ def _args(**train: Any) -> Any:
         two_stage_one_proposal_size=True,
         pretrain_weights=None,
     )
-    train_config = TrainConfig(dataset_dir=".", output_dir=".", keypoint_oks_sigmas=[0.05] * NUM_KEYPOINTS, **train)
-    return _namespace_from_configs(model_config, train_config)
+    settings.update(model)
+    return RFDETRKeypointPreviewConfig(**settings)
+
+
+def _train_config(**train: Any) -> TrainConfig:
+    """Train config of the test models; ``train`` overrides it.
+
+    Examples:
+        >>> _train_config(keypoint_dn_number=4).keypoint_dn_number
+        4
+    """
+    return TrainConfig(dataset_dir=".", output_dir=".", keypoint_oks_sigmas=[0.05] * NUM_KEYPOINTS, **train)
+
+
+def _args(**train: Any) -> Any:
+    """Builder namespace of the small HD keypoint model of :func:`_model_config`; ``train`` overrides the train config.
+
+    Examples:
+        >>> _args().encoder, _args(keypoint_dn_number=4).keypoint_dn_number
+        ('hgnetv2_b4', 4)
+    """
+    return _namespace_from_configs(_model_config(), _train_config(**train))
 
 
 def _samples() -> Any:
@@ -199,12 +233,12 @@ class TestHDModel:
         assert model.keypoint_dn_label_embed is not None
         assert model.backbone[0].cross_attn_projector is not None
 
-    def test_second_projector_needs_the_fine_map(self) -> None:
+    def test_one_keypoint_map_needs_the_fine_map(self) -> None:
         args = _args()
         args.keypoint_fine_stride = 0
         args.keypoint_part_regions = []
         args.keypoint_part_tokens = []
-        with pytest.raises(ValueError, match="needs keypoint_fine_stride"):
+        with pytest.raises(ValueError, match="needs the keypoint maps at the projector levels"):
             build_model(args)
 
     def test_inference_has_no_denoising(self, hd_model_and_args: tuple[LWDETR, Any]) -> None:
@@ -305,23 +339,26 @@ class TestPartTokensCNN:
             PartTokensCNN(8, 16, 16, 4, [1, 2], 8, 4, tile=2, zoom=2)
 
 
+SIMPLIFIED = dict(
+    cross_attn_projector_scale=["P3", "P4", "P5"],
+    keypoint_fine_stride=0,
+    keypoint_part_regions=[],
+    keypoint_part_tokens=[],
+)
+SIMPLIFIED_TRAIN = dict(keypoint_part_oks_loss_coef=4.0, keypoint_part_oks_cost_coef=4.0, keypoint_score_oks=True)
+
+
 def _simplified_args(**train: Any) -> Any:
-    """Builder namespace of the simplified HD model: the base GroupPose model on HGNetV2 + hybrid encoder, no second
-    projector, no fine map, no part pieces; DETRPose-L's OKS loss / cost and the OKS score target.
+    """Builder namespace of the simplified HD model: ref 1272's layout (box maps + keypoint maps of their own) on
+    HGNetV2 + hybrid encoder at P3 / P4 / P5, no fine map, no part pieces; DETRPose-L's OKS loss / cost and the OKS
+    score target.
 
     Examples:
         >>> args = _simplified_args()
-        >>> args.dual_projector, args.keypoint_fine_stride, args.keypoint_part_regions, args.keypoint_score_oks
-        (False, 0, [], True)
+        >>> args.dual_projector, args.cross_attn_projector_scale, args.keypoint_fine_stride, args.keypoint_score_oks
+        (True, ['P3', 'P4', 'P5'], 0, True)
     """
-    args = _args(keypoint_part_oks_loss_coef=4.0, keypoint_part_oks_cost_coef=4.0, keypoint_score_oks=True, **train)
-    args.dual_projector = False
-    args.dual_projector_kp_only = False
-    args.cross_attn_projector_scale = None
-    args.keypoint_fine_stride = 0
-    args.keypoint_part_regions = []
-    args.keypoint_part_tokens = []
-    return args
+    return _namespace_from_configs(_model_config(**SIMPLIFIED), _train_config(**{**SIMPLIFIED_TRAIN, **train}))
 
 
 @pytest.fixture(scope="module")
@@ -338,11 +375,14 @@ def simplified_model_and_args() -> tuple[LWDETR, Any]:
 
 
 class TestSimplifiedHDModel:
-    """Base GroupPose model on the DETRPose-L encoder: box and keypoint tokens read P3 / P4 / P5, as in DETRPose."""
+    """Ref 1272's layout on the DETRPose-L encoder: box tokens read the hybrid encoder's P3 / P4 / P5, keypoint
+    tokens the keypoint maps of the second projector at the same levels."""
 
     def test_pieces(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
         model, _ = simplified_model_and_args
-        assert model.backbone[0].cross_attn_projector is None
+        projector = model.backbone[0].cross_attn_projector
+        assert isinstance(projector, HybridKeypointProjector)
+        assert projector.levels == [0, 1, 2]
         assert model.part_tokens is None
         assert getattr(model.transformer, "kp_fine_map", None) is None
         layer = model.transformer.decoder.layers[0]
@@ -355,6 +395,22 @@ class TestSimplifiedHDModel:
         with torch.no_grad():
             out = model(_samples())
         assert out["pred_keypoints"].shape[:3] == (2, NUM_QUERIES, NUM_KEYPOINTS)
+
+    def test_keypoint_tokens_read_the_keypoint_maps(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
+        model, _ = simplified_model_and_args
+        model.eval()
+        projector = model.backbone[0].cross_attn_projector
+        generator = torch.Generator().manual_seed(7)
+        with torch.no_grad():
+            before = model(_samples())["pred_keypoints"]
+            saved = [conv.weight.clone() for conv in projector.convs]
+            for conv in projector.convs:
+                # Not a pure rescale: the LayerNorm after the convolution would cancel it.
+                conv.weight.add_(0.1 * torch.randn(conv.weight.shape, generator=generator))
+            after = model(_samples())["pred_keypoints"]
+            for conv, weight in zip(projector.convs, saved):
+                conv.weight.copy_(weight)
+        assert not torch.allclose(after, before)
 
     def test_training_step(self, simplified_model_and_args: tuple[LWDETR, Any]) -> None:
         model, args = simplified_model_and_args
@@ -370,5 +426,81 @@ class TestSimplifiedHDModel:
         total.backward()
         stem = model.backbone[0].encoder.stem.stem1.conv.weight
         assert stem.grad is not None and torch.isfinite(stem.grad).all() and stem.grad.abs().sum() > 0
+        for conv in model.backbone[0].cross_attn_projector.convs:
+            assert conv.weight.grad is not None and conv.weight.grad.abs().sum() > 0
         kp_attn = model.transformer.decoder.layers[0].kp_cross_attn.value_proj.weight
         assert kp_attn.grad is not None and kp_attn.grad.abs().sum() > 0
+        # Every trainable weight gets a gradient: multi-GPU training (DDP) stops on a weight without one.
+        unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+        assert unused == []
+
+
+@pytest.fixture
+def dinov2_checkpoint(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, dict[str, torch.Tensor]]:
+    """A checkpoint of a small ref-1272-layout model (DINOv2-S windowed, patch 12, one level, two projectors) with the
+    decoder settings of the test models, and its weights. Pretrained weights are skipped (no network).
+
+    Examples:
+        >>> # a pytest fixture, not callable directly
+        >>> dinov2_checkpoint()  # doctest: +SKIP
+    """
+    monkeypatch.setattr(
+        WindowedDinov2WithRegistersBackbone,
+        "from_pretrained",
+        classmethod(lambda cls, name, config: cls(config)),
+    )
+    config = RFDETRKeypointPreviewConfig(
+        resolution=96, num_queries=NUM_QUERIES, num_select=NUM_QUERIES, group_detr=2, pretrain_weights=None
+    )
+    torch.manual_seed(1)
+    model = build_model(_namespace_from_configs(config, _train_config()))
+    state = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    path = tmp_path / "ref.pth"
+    torch.save({"model": state}, path)
+    return path, state
+
+
+class TestWarmStartFromRef:
+    """Ref 1272 (DINOv2, one level) into the simplified HD model: everything outside the backbone loads."""
+
+    def test_decoder_and_heads_load(self, dinov2_checkpoint: tuple[Path, dict[str, torch.Tensor]]) -> None:
+        path, ref = dinov2_checkpoint
+        config = _model_config(**SIMPLIFIED, pretrain_weights=str(path))
+        torch.manual_seed(0)
+        model = build_model(_namespace_from_configs(config, _train_config(**SIMPLIFIED_TRAIN)))
+        backbone_before = {k: v.clone() for k, v in model.state_dict().items() if k.startswith("backbone.")}
+        load_pretrain_weights(model, config)
+        state = model.state_dict()
+        not_loaded = [k for k in state if not k.startswith("backbone.") and k not in ref]
+        assert not_loaded == []
+        inflated = []
+        for key, value in state.items():
+            if key.startswith("backbone."):
+                assert torch.equal(value, backbone_before[key]), key  # the new encoder keeps its own weights
+            elif value.shape == ref[key].shape:
+                assert torch.equal(value, ref[key]), key
+            else:
+                inflated.append(key.rsplit(".", 2)[-2])
+        assert inflated and set(inflated) <= {"sampling_offsets", "attention_weights"}
+
+
+class TestAlignToRef:
+    """Stage 1: the new encoder and both projectors learn the ref model's two maps; nothing else trains."""
+
+    def test_both_map_pyramids_learn_the_ref_maps(
+        self, dinov2_checkpoint: tuple[Path, dict[str, torch.Tensor]]
+    ) -> None:
+        path, _ = dinov2_checkpoint
+        args = _simplified_args()
+        torch.manual_seed(0)
+        model = build_model(args)
+        teacher = build_align_teacher(args, str(path), dict(TEACHER))
+        freeze_all_but_backbone(model)
+        samples = nested_tensor_from_tensor_list([torch.randn(3, 96, 96) for _ in range(2)])
+        loss = backbone_align_loss(model, teacher, samples)
+        assert torch.isfinite(loss) and loss > 0
+        loss.backward()
+        hybrid = model.backbone[0].projector
+        assert all(conv.weight.grad.abs().sum() > 0 for conv in model.backbone[0].cross_attn_projector.convs)
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in hybrid.parameters())
+        assert all(p.grad is None for n, p in model.named_parameters() if not n.startswith("backbone."))

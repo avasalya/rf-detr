@@ -141,8 +141,8 @@ def freeze_all_but_backbone(model: nn.Module) -> int:
     return trainable
 
 
-def _map_loss(student: list[NestedTensor], teacher: list[NestedTensor], name: str) -> Tensor:
-    """L2 loss between two lists of feature maps, the teacher's resized to the student's grid.
+def _map_losses(student: list[NestedTensor], teacher: list[NestedTensor], name: str) -> list[Tensor]:
+    """L2 losses between two lists of feature maps, one per student level, the teacher's resized to the student's grid.
 
     A single-level teacher (the DINOv2 P4 map) and a multi-level student (HGNetV2 P3 / P4 / P5): every student level
     learns the teacher's map resized to its own grid. The decoder's cross-attention, inflated from one level to
@@ -154,7 +154,7 @@ def _map_loss(student: list[NestedTensor], teacher: list[NestedTensor], name: st
         name: Name of the map list, for error messages.
 
     Returns:
-        Sum over the levels of the mean squared difference.
+        The mean squared difference of each student level.
 
     Raises:
         ValueError: If the two lists differ in length (and the teacher has more than one level) or channel count.
@@ -163,7 +163,7 @@ def _map_loss(student: list[NestedTensor], teacher: list[NestedTensor], name: st
         teacher = teacher * len(student)
     if len(student) != len(teacher):
         raise ValueError(f"Backbone alignment: {name} has {len(student)} levels, the teacher's {len(teacher)}")
-    loss = student[0].tensors.new_zeros((), dtype=torch.float32)
+    losses = []
     for student_map, teacher_map in zip(student, teacher):
         source = student_map.tensors.float()
         target = teacher_map.tensors.float()
@@ -175,15 +175,16 @@ def _map_loss(student: list[NestedTensor], teacher: list[NestedTensor], name: st
             # Antialiased: a finer teacher grid (patch 12) is averaged onto a coarser student grid (patch 16,
             # stride 32), not sampled; onto a finer one (stride 8) this is plain bilinear upsampling.
             target = F.interpolate(target, size=source.shape[-2:], mode="bilinear", align_corners=False, antialias=True)
-        loss = loss + F.mse_loss(source, target)
-    return loss
+        losses.append(F.mse_loss(source, target))
+    return losses
 
 
-def backbone_align_loss(model: nn.Module, teacher: Joiner, samples: NestedTensor) -> Tensor:
-    """Loss of one alignment step: the student's backbone maps against the frozen teacher's on the same images.
+def backbone_align_terms(model: nn.Module, teacher: Joiner, samples: NestedTensor) -> dict[str, Tensor]:
+    """Per-map losses of one alignment step: the student's backbone maps against the frozen teacher's, same images.
 
-    Both projector outputs are matched: the map the decoder reads and, when the model has a second projector, the
-    map the keypoint stream reads. Only the backbones run.
+    Both projector outputs are matched: the maps the decoder reads (``box_<level>``) and, when the model has a second
+    projector, the maps the keypoint stream reads (``keypoint_<level>``), level 0 = the finest. Only the backbones
+    run.
 
     Args:
         model: The model being aligned (``model.backbone[0]`` is its encoder with the projectors).
@@ -191,7 +192,7 @@ def backbone_align_loss(model: nn.Module, teacher: Joiner, samples: NestedTensor
         samples: The batch of images.
 
     Returns:
-        Scalar loss.
+        One scalar loss per map, by name.
 
     Raises:
         ValueError: If one model has a second projector and the other has none, or the map lists do not match.
@@ -201,7 +202,22 @@ def backbone_align_loss(model: nn.Module, teacher: Joiner, samples: NestedTensor
     student_maps, student_cross = cast(Any, model).backbone[0](samples)
     if (student_cross is None) != (teacher_cross is None):
         raise ValueError("Backbone alignment: student and teacher must both have a second projector, or neither")
-    loss = _map_loss(student_maps, teacher_maps, "the projector map")
+    terms = {f"box_{i}": loss for i, loss in enumerate(_map_losses(student_maps, teacher_maps, "the projector map"))}
     if student_cross is not None and teacher_cross is not None:
-        loss = loss + _map_loss(student_cross, teacher_cross, "the second projector map")
-    return loss
+        cross = _map_losses(student_cross, teacher_cross, "the second projector map")
+        terms.update({f"keypoint_{i}": loss for i, loss in enumerate(cross)})
+    return terms
+
+
+def backbone_align_loss(model: nn.Module, teacher: Joiner, samples: NestedTensor) -> Tensor:
+    """Loss of one alignment step: the sum of :func:`backbone_align_terms`.
+
+    Args:
+        model: The model being aligned (``model.backbone[0]`` is its encoder with the projectors).
+        teacher: Frozen teacher backbone (:func:`build_align_teacher`).
+        samples: The batch of images.
+
+    Returns:
+        Scalar loss.
+    """
+    return cast(Tensor, sum(backbone_align_terms(model, teacher, samples).values()))

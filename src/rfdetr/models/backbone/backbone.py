@@ -109,10 +109,12 @@ class Backbone(BackboneBase):
             # HGNetV2 + the DETRPose hybrid encoder as projector (P3/P4/P5 <- stages 1/2/3), see hgnetv2.py.
             # out_feature_indexes are HGNetV2 stage indices here. pretrained_encoder: a DETRPose checkpoint whose
             # backbone and hybrid encoder are loaded (the released DETRPose-L one); None = the weights come from an
-            # RF-DETR checkpoint. dual_projector: a second map for the keypoint path (HybridKeypointProjector, on the
-            # hybrid encoder's P3), the counterpart of the DINOv2 models' second projector.
-            if dual_projector and list(cross_attn_scale) != ["P3"]:
-                raise ValueError(f"HGNetV2 backbone: the second projector gives P3 only, got {list(cross_attn_scale)}")
+            # RF-DETR checkpoint. dual_projector: keypoint maps of their own (HybridKeypointProjector, on the hybrid
+            # encoder's outputs at the cross_attn_projector_scale levels), the counterpart of the DINOv2 models'
+            # second projector.
+            unknown = sorted(set(cross_attn_scale) - set(self.projector_scale))
+            if dual_projector and unknown:
+                raise ValueError(f"HGNetV2 backbone: keypoint map levels {unknown} are not hybrid encoder outputs")
             needed = sorted({hgnetv2_level_to_stage(level) for level in self.projector_scale})
             out_stages = sorted(out_feature_indexes) if out_feature_indexes else needed
             missing = set(needed) - set(out_stages)
@@ -125,7 +127,11 @@ class Backbone(BackboneBase):
             self.projector = HybridEncoderProjector(
                 self.encoder._out_feature_channels, out_stages, list(self.projector_scale), out_channels
             )
-            self.cross_attn_projector = HybridKeypointProjector(out_channels) if dual_projector else None
+            self.cross_attn_projector = (
+                HybridKeypointProjector(out_channels, [list(self.projector_scale).index(lv) for lv in cross_attn_scale])
+                if dual_projector
+                else None
+            )
             if pretrained_encoder:
                 load_detrpose_weights(self.encoder, self.projector, pretrained_encoder)
             if freeze_encoder:

@@ -1900,10 +1900,14 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
 
     args.num_feature_levels = len(args.projector_scale)  # type: ignore[attr-defined]
     if isinstance(getattr(backbone[0], "encoder", None), HGNetV2) and args.dual_projector:
-        # The second map (one level) is read through the keypoint fine map; read directly, the keypoint attention
-        # would expect one map per pyramid level.
-        if not getattr(args, "keypoint_fine_stride", 0):
-            raise ValueError("HGNetV2 with dual_projector needs keypoint_fine_stride")
+        # Read directly, the keypoint attention samples the keypoint maps with the box maps' level geometry
+        # (Transformer.forward): one keypoint map per projector level. Through the keypoint fine map, one is enough.
+        kp_levels = list(getattr(args, "cross_attn_projector_scale", None) or args.projector_scale)
+        if not getattr(args, "keypoint_fine_stride", 0) and kp_levels != list(args.projector_scale):
+            raise ValueError(
+                f"HGNetV2 with dual_projector and no keypoint_fine_stride needs the keypoint maps at the projector "
+                f"levels {list(args.projector_scale)}, got {kp_levels}"
+            )
     if getattr(args, "keypoint_fine_anyup_keys", "map") == "encoder":
         # AnyUp's keys from the encoder's last map: the backbone keeps it, the fine map gets its width.
         backbone[0].keep_last_encoder_map = True

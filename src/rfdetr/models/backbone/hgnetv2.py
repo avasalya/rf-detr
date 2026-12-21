@@ -618,36 +618,41 @@ class HybridEncoderProjector(nn.Module):
 
 
 class HybridKeypointProjector(nn.Module):
-    """Second projector of the HD model: the map the keypoint tokens and the keypoint fine map read.
+    """Second projector of the HD model: the maps the keypoint tokens (and the keypoint fine map) read.
 
-    Its input is the hybrid encoder's normalised P3 output; a 1x1 convolution and a channel LayerNorm give a map
-    of its own, the counterpart of the second projector (``dual_projector_kp_only``) of the DINOv2 models the decoder
-    is loaded from. Backbone alignment matches it to that second projector's map, and the hybrid encoder's levels to
-    the first one's, so each trained reader keeps the map it was trained on. The convolution starts as the identity:
-    before alignment the map is the hybrid encoder's P3.
+    Its inputs are the hybrid encoder's normalised outputs; per level, a 1x1 convolution and a channel LayerNorm give
+    a map of its own, the counterpart of the second projector (``dual_projector_kp_only``) of the DINOv2 models the
+    decoder is loaded from. Backbone alignment matches these maps to that second projector's map, and the hybrid
+    encoder's levels to the first one's, so each trained reader keeps the map it was trained on. Every convolution
+    starts as the identity: before alignment the maps are the hybrid encoder's own.
 
     Args:
         channels: Decoder width (input and output channels).
+        levels: Indices into the hybrid encoder's outputs (0 = P3, 1 = P4, 2 = P5), one keypoint map each.
 
     Examples:
-        >>> head = HybridKeypointProjector(4)
-        >>> x = torch.randn(1, 4, 3, 3)
-        >>> out = head([x, x[..., :1, :1]])
-        >>> len(out), tuple(out[0].shape), bool(torch.equal(head.conv.weight[:, :, 0, 0], torch.eye(4)))
-        (1, (1, 4, 3, 3), True)
+        >>> head = HybridKeypointProjector(4, [0, 1])
+        >>> x = torch.randn(1, 4, 4, 4)
+        >>> out = head([x, x[..., ::2, ::2], x[..., ::4, ::4]])
+        >>> [tuple(m.shape) for m in out], bool(torch.equal(head.convs[1].weight[:, :, 0, 0], torch.eye(4)))
+        ([(1, 4, 4, 4), (1, 4, 2, 2)], True)
     """
 
-    def __init__(self, channels: int) -> None:
+    def __init__(self, channels: int, levels: list[int]) -> None:
         super().__init__()
-        self.conv = nn.Conv2d(channels, channels, 1)
+        if not levels or sorted(set(levels)) != list(levels):
+            raise ValueError(f"keypoint map levels must be distinct and ascending, got {levels}")
+        self.levels = list(levels)
+        self.convs = nn.ModuleList([nn.Conv2d(channels, channels, 1) for _ in levels])
         with torch.no_grad():
-            self.conv.weight.copy_(torch.eye(channels)[:, :, None, None])
-            self.conv.bias.zero_()
-        self.norm = cast(nn.Module, get_norm("LN", channels))
+            for conv in self.convs:
+                conv.weight.copy_(torch.eye(channels)[:, :, None, None])
+                conv.bias.zero_()
+        self.norms = nn.ModuleList([cast(nn.Module, get_norm("LN", channels)) for _ in levels])
 
     def forward(self, maps: list[Tensor]) -> list[Tensor]:
-        """Return ``[map]`` from the first (P3) of the hybrid encoder's normalised outputs."""
-        return [self.norm(self.conv(maps[0]))]
+        """Return one keypoint map per configured level, from the hybrid encoder's normalised outputs."""
+        return [norm(conv(maps[level])) for level, conv, norm in zip(self.levels, self.convs, self.norms)]
 
 
 def detrpose_state_parts(state: dict[str, Tensor]) -> tuple[dict[str, Tensor], dict[str, Tensor]]:

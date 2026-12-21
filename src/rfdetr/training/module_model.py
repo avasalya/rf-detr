@@ -51,7 +51,7 @@ from rfdetr.models.weights import (
     load_pretrain_weights,
 )
 from rfdetr.training.block_fisher import BlockFisher, restrict_loss_to_keypoints
-from rfdetr.training.backbone_align import backbone_align_loss, build_align_teacher, freeze_all_but_backbone
+from rfdetr.training.backbone_align import backbone_align_terms, build_align_teacher, freeze_all_but_backbone
 from rfdetr.training.feature_distill import BackboneMapCapture, feature_distill_loss, split_batch, teacher_side
 from rfdetr.training.callbacks.coco_eval import _get_ema_inner_module
 from rfdetr.training.callbacks.lr_plateau import PlateauLRScaleCallback
@@ -1350,10 +1350,19 @@ class RFDETRModelModule(LightningModule):
         teacher = self._align_teacher[0]
         if next(teacher.parameters()).device != samples.tensors.device:
             teacher.to(samples.tensors.device)
-        loss = backbone_align_loss(self.model, teacher, samples)
+        terms = backbone_align_terms(self.model, teacher, samples)
+        loss = cast(Tensor, sum(terms.values()))
         logger.info("TRAIN_LOSS_DONE: epoch=%s batch=%d loss=%.6f",
                     self.current_epoch, batch_idx + 1, float(loss.detach().cpu()))
         train_log_on_step = bool(self.train_config.train_log_on_step)
+        # Every map's loss is kept (metrics.csv / TensorBoard): which level or which map lags shows here.
+        self.log_dict(
+            {f"train/align_{name}": value.detach() for name, value in terms.items()},
+            on_step=train_log_on_step,
+            on_epoch=True,
+            sync_dist=bool(self.train_config.train_log_sync_dist),
+            batch_size=batch_size,
+        )
         self.log(
             "train/loss",
             loss,
