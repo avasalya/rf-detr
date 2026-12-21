@@ -635,6 +635,7 @@ class SetCriterion(nn.Module):
         part_unit_groups: list[list[int]] | None = None,
         keypoint_part_oks_loss: bool = False,
         keypoint_oks_sigma_scale: dict[str, float] | None = None,
+        keypoint_score_oks: bool = False,
     ) -> None:
         """Create the criterion.
 
@@ -657,6 +658,8 @@ class SetCriterion(nn.Module):
             keypoint_part_oks_loss: add ``loss_keypoints_oks``, the per-part OKS loss (rfdetr.models.part_oks), to
                 the keypoint losses; needs ``keypoint_oks_sigmas``
             keypoint_oks_sigma_scale: per-part factor on ``keypoint_oks_sigmas`` for that loss only
+            keypoint_score_oks: score target of a matched person with labelled keypoints = its whole-body OKS
+                (official sigmas) in place of the box IoU (DETRPose KSVF); needs ``keypoint_oks_sigmas``
         """
         super().__init__()
         self.part_unit_groups = [[int(start), int(end)] for start, end in (part_unit_groups or [])]
@@ -687,6 +690,9 @@ class SetCriterion(nn.Module):
         if keypoint_part_oks_loss and not keypoint_oks_sigmas:
             raise ValueError("keypoint_part_oks_loss_coef > 0 needs keypoint_oks_sigmas")
         self.keypoint_part_oks_loss = keypoint_part_oks_loss
+        if keypoint_score_oks and not keypoint_oks_sigmas:
+            raise ValueError("keypoint_score_oks needs keypoint_oks_sigmas")
+        self.keypoint_score_oks = keypoint_score_oks
         self.part_oks_sigmas: Tensor | None
         self.register_buffer(
             "part_oks_sigmas",
@@ -837,7 +843,7 @@ class SetCriterion(nn.Module):
                 box_ops.box_cxcywh_to_xyxy(src_boxes.detach()),
                 box_ops.box_cxcywh_to_xyxy(target_boxes),
             )
-            pos_ious = iou_targets.clone().detach()
+            pos_ious = self._score_targets(outputs, targets, indices, idx, target_classes_o, iou_targets.detach())
             prob = src_logits.sigmoid()
             # init positive weights and negative weights
             pos_weights = torch.zeros_like(src_logits)
@@ -1256,6 +1262,47 @@ class SetCriterion(nn.Module):
             loss_sum[p] = part_loss[has].sum()
             count[p] = has.sum()
         return loss_sum, count
+
+    def _score_targets(
+        self,
+        outputs: dict[str, Any],
+        targets: list[dict[str, Tensor]],
+        indices: list[tuple[Tensor, Tensor]],
+        idx: tuple[Tensor, Tensor],
+        target_labels: Tensor,
+        ious: Tensor,
+    ) -> Tensor:
+        """Score targets of the matched queries: box IoU, or whole-body OKS with ``keypoint_score_oks``.
+
+        DETRPose's KSVF ("DETRPose: Real-time end-to-end transformer model for multi-person pose estimation",
+        https://arxiv.org/abs/2506.13027, Table 6: +1.0 AP) scores a pose by its OKS, the quantity the keypoint AP
+        ranks by. Here the OKS takes the official sigmas (no ``keypoint_oks_sigma_scale``, no part weights) and the
+        DETRPose area ``0.53 * w * h``. A matched target without a labelled keypoint, or of another class, keeps
+        its box IoU; so does an output without keypoints.
+
+        Args:
+            outputs: One layer's outputs.
+            targets: Targets of the batch.
+            indices: Matching of that layer.
+            idx: ``(batch, query)`` of the matched queries, in the order of ``indices``.
+            target_labels: ``[N]`` labels of the matched targets.
+            ious: ``[N]`` box IoU of the matched pairs.
+
+        Returns:
+            ``[N]`` detached targets in ``[0, 1]``.
+        """
+        if not self.keypoint_score_oks or "pred_keypoints" not in outputs or ious.numel() == 0:
+            return ious
+        assert self.keypoint_oks_sigmas is not None
+        device = ious.device
+        target_keypoints = torch.cat([t["keypoints"][j] for t, (_, j) in zip(targets, indices)], dim=0).to(device)
+        target_boxes = torch.cat([t["boxes"][j] for t, (_, j) in zip(targets, indices)], dim=0).to(device)
+        num_kp = target_keypoints.shape[1]
+        pred_xy = outputs["pred_keypoints"][idx][:, :num_kp, :2].float()
+        areas = (target_boxes[:, 2] * target_boxes[:, 3] * 0.53).clamp(min=1e-6).float()
+        oks = keypoint_oks(pred_xy, target_keypoints.float(), areas, self.keypoint_oks_sigmas[:num_kp].to(device))
+        use = (target_labels.to(device) == self.pose_class_index) & (target_keypoints[..., 2] > 0).any(-1)
+        return torch.where(use, oks.to(ious.dtype), ious).detach()
 
     def _pose_oks_terms(self, pred_xy: Tensor, target_keypoints: Tensor, target_boxes: Tensor) -> tuple[Tensor, Tensor]:
         """OKS of matched pose predictions and whether each target has a labelled keypoint.

@@ -20,6 +20,7 @@ from rfdetr.models.backbone.hgnetv2 import (
     FrozenBatchNorm2d,
     HGNetV2,
     HybridEncoderProjector,
+    StemBlock,
     load_detrpose_weights,
 )
 from rfdetr.utilities.tensors import NestedTensor
@@ -51,6 +52,8 @@ def _backbone(pretrained_encoder: str | None = None) -> Backbone:
 def _randomise(module: torch.nn.Module, seed: int) -> None:
     """Fill every parameter and floating buffer of ``module`` with random values (positive running variances).
 
+    The stem's input statistics (``mean``, ``std``) are left as they are.
+
     Examples:
         >>> norm = FrozenBatchNorm2d(2)
         >>> _randomise(norm, 0)
@@ -60,7 +63,8 @@ def _randomise(module: torch.nn.Module, seed: int) -> None:
     generator = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for name, tensor in [*module.named_parameters(), *module.named_buffers()]:
-            if not tensor.is_floating_point():
+            # the stem's input statistics are constants, not weights
+            if not tensor.is_floating_point() or name.split(".")[-1] in ("mean", "std"):
                 continue
             values = torch.rand(tensor.shape, generator=generator)
             tensor.copy_(values + 0.5 if name.endswith("running_var") else values - 0.5)
@@ -98,6 +102,24 @@ class TestHGNetV2:
         checkpointed.load_state_dict(plain.state_dict())
         x = torch.randn(1, 3, 32, 32)
         assert torch.allclose(plain(x)[0], checkpointed(x)[0], atol=1e-5)
+
+
+class TestInputPixels:
+    """DETRPose trained HGNetV2 on [0, 1] pixels; RF-DETR feeds ImageNet-normalised images."""
+
+    def test_stem_undoes_the_imagenet_normalisation(self) -> None:
+        """The stem on a normalised image equals the stem on the [0, 1] pixels it came from."""
+        torch.manual_seed(0)
+        stem = StemBlock(3, 8, 16).eval()
+        _randomise(stem, seed=1)
+        pixels = torch.rand(2, 3, 32, 32)
+        mean = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+        torch.testing.assert_close(stem((pixels - mean) / std), stem.features(pixels), atol=1e-5, rtol=1e-5)
+
+    def test_statistics_are_not_in_the_state_dict(self) -> None:
+        """The DETRPose checkpoint loads strictly, so the stem adds no state tensors."""
+        assert not any(key.split(".")[-1] in ("mean", "std") for key in StemBlock(3, 8, 16).state_dict())
 
 
 class TestHybridEncoderProjector:

@@ -1601,6 +1601,10 @@ class TrainConfig(BaseConfig):
     # Per-part factor on keypoint_oks_sigmas in the OKS loss and matching cost only (never in evaluation), e.g.
     # {face: 0.5, lefthand: 0.5, righthand: 0.5}; parts: body, foot, face, lefthand, righthand.
     keypoint_oks_sigma_scale: dict[str, float] = Field(default_factory=dict)
+    # DETRPose KSVF (https://arxiv.org/abs/2506.13027, Table 6): the score target of a matched person with labelled
+    # keypoints is its whole-body OKS (official keypoint_oks_sigmas) in place of the box IoU. Needs
+    # keypoint_oks_sigmas.
+    keypoint_score_oks: bool = False
     # GroupPose contrastive keypoint denoising (rfdetr.models.keypoint_dn; training only): positive / negative pairs
     # per image at most (DETRPose 20; 0 = off), label noise (DINO and DETRPose 0.5) and box noise (DINO 0.4,
     # config/DINO/DINO_4scale.py). The keypoint noise is in OKS of keypoint_oks_sigmas x keypoint_oks_sigma_scale.

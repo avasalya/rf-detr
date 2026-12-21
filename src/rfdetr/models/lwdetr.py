@@ -2065,6 +2065,7 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
             part_unit_groups=part_unit_groups,
             keypoint_part_oks_loss=part_oks_loss,
             keypoint_oks_sigma_scale=getattr(args, "keypoint_oks_sigma_scale", None),
+            keypoint_score_oks=getattr(args, "keypoint_score_oks", False),
         )
     else:
         criterion = SetCriterion(
@@ -2087,6 +2088,7 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
             part_unit_groups=part_unit_groups,
             keypoint_part_oks_loss=part_oks_loss,
             keypoint_oks_sigma_scale=getattr(args, "keypoint_oks_sigma_scale", None),
+            keypoint_score_oks=getattr(args, "keypoint_score_oks", False),
         )
     criterion.to(device)
     postprocess = PostProcess(

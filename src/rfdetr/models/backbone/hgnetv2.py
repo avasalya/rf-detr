@@ -171,11 +171,35 @@ class LightConvBNAct(nn.Module):
         return cast(Tensor, self.conv2(self.conv1(x)))
 
 
+#: Channel statistics of RF-DETR's input normalisation (``rfdetr.datasets.transforms.Normalize``, ``RFDETR.means``,
+#: every exporter). DETRPose trains and evaluates HGNetV2 on plain [0, 1] pixels (``T.Normalize(mean=[0, 0, 0],
+#: std=[1, 1, 1])`` in its configs/detrpose/include/dataset.py), so the stem undoes RF-DETR's normalisation.
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+
+
 class StemBlock(nn.Module):
-    """HGNetV2 stem: stride 4 with a max-pool and a convolution branch."""
+    """HGNetV2 stem: stride 4 with a max-pool and a convolution branch.
+
+    The input is RF-DETR's ImageNet-normalised image; it is mapped back to the [0, 1] pixels the DETRPose weights
+    were trained on before the first convolution.
+
+    Examples:
+        >>> stem = StemBlock(3, 4, 8).eval()
+        >>> pixels = torch.rand(1, 3, 16, 16)
+        >>> normalised = (pixels - stem.mean) / stem.std
+        >>> torch.allclose(stem(normalised), stem.features(pixels), atol=1e-5)
+        True
+    """
+
+    mean: Tensor
+    std: Tensor
 
     def __init__(self, in_chs: int, mid_chs: int, out_chs: int) -> None:
         super().__init__()
+        # Not in the state dict: the DETRPose checkpoint loads strictly and has no such tensors.
+        self.register_buffer("mean", torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1), persistent=False)
         self.stem1 = ConvBNAct(in_chs, mid_chs, kernel_size=3, stride=2)
         self.stem2a = ConvBNAct(mid_chs, mid_chs // 2, kernel_size=2, stride=1)
         self.stem2b = ConvBNAct(mid_chs // 2, mid_chs, kernel_size=2, stride=1)
@@ -184,7 +208,11 @@ class StemBlock(nn.Module):
         self.pool = nn.MaxPool2d(kernel_size=2, stride=1, ceil_mode=True)
 
     def forward(self, x: Tensor) -> Tensor:
-        """Stride-4 stem features."""
+        """Stride-4 stem features of an ImageNet-normalised image."""
+        return self.features(x * self.std.to(x.dtype) + self.mean.to(x.dtype))
+
+    def features(self, x: Tensor) -> Tensor:
+        """Stride-4 stem features of [0, 1] pixels (DETRPose's input)."""
         x = F.pad(self.stem1(x), (0, 1, 0, 1))
         x2 = self.stem2b(F.pad(self.stem2a(x), (0, 1, 0, 1)))
         x = torch.cat([self.pool(x), x2], dim=1)
