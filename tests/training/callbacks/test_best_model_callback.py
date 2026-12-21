@@ -424,6 +424,143 @@ class TestEvaluatesBaseModel:
         assert cb._smoothed_regular == 0.0
 
 
+_PARTS = ("body", "foot", "face", "lefthand", "righthand", "hand")
+
+
+def _part_metrics(prefix: str, wb: float, face: float, hand: float) -> dict[str, float]:
+    """Return whole-body validation metrics under ``prefix`` with the given WB, face and hand values.
+
+    Examples:
+        >>> m = _part_metrics("val/ema_keypoint_map_", 0.6, 0.8, 0.5)
+        >>> m["val/ema_keypoint_map_50_95"], m["val/ema_keypoint_map_face"], m["val/ema_keypoint_map_righthand"]
+        (0.6, 0.8, 0.5)
+    """
+    return {
+        f"{prefix}50_95": wb,
+        f"{prefix}body": 0.7,
+        f"{prefix}foot": 0.7,
+        f"{prefix}face": face,
+        f"{prefix}lefthand": hand,
+        f"{prefix}righthand": hand,
+    }
+
+
+def _ema_callback_with(weight: float) -> MagicMock:
+    """Return a mock EMA callback whose EMA weights are ``{"w": tensor([weight])}``.
+
+    Examples:
+        >>> _ema_callback_with(2.0).get_ema_model_state_dict()["w"].item()
+        2.0
+    """
+    ema_callback = MagicMock()
+    ema_callback.get_ema_model_state_dict.return_value = {"w": torch.tensor([weight])}
+    ema_callback.state_dict.return_value = {}
+    return ema_callback
+
+
+class TestPartBests:
+    """COMET3D: every epoch with a new best in any part is written to its own file from the weights in memory."""
+
+    def _validate(self, cb: BestModelCallback, epoch: int, face: float, hand: float, weight: float) -> None:
+        """Run one EMA validation at ``epoch`` with flat WB/body/foot and the given face, hand and EMA weight."""
+        trainer = _make_trainer(
+            _part_metrics("val/ema_keypoint_map_", 0.6, face, hand),
+            current_epoch=epoch,
+            callbacks=[_ema_callback_with(weight)],
+        )
+        cb.on_validation_end(trainer, _make_pl_module())
+
+    def _callback(self, tmp_path: Path, evaluates_base_model: bool = False) -> BestModelCallback:
+        """Return a callback that tracks the six whole-body parts on the EMA keypoint monitor."""
+        return BestModelCallback(
+            output_dir=str(tmp_path),
+            monitor_regular="val/keypoint_map_50_95",
+            monitor_ema="val/ema_keypoint_map_50_95",
+            evaluates_base_model=evaluates_base_model,
+            part_metrics=_PARTS,
+        )
+
+    def test_face_gain_with_flat_wb_writes_that_epochs_weights(self, tmp_path: Path) -> None:
+        """A face-only gain must keep the weights validated in that epoch, under that epoch's name."""
+        cb = self._callback(tmp_path)
+        self._validate(cb, 0, face=0.80, hand=0.50, weight=0.0)
+        self._validate(cb, 1, face=0.81, hand=0.50, weight=1.0)
+
+        checkpoint = torch.load(tmp_path / "checkpoint_parts_best_ema_ep1.pth", map_location="cpu", weights_only=False)
+
+        assert (checkpoint["epoch"], checkpoint["model"]["w"].item()) == (1, 1.0)
+
+    def test_no_file_when_no_part_rises(self, tmp_path: Path) -> None:
+        """An epoch that sets no new best in any part writes nothing."""
+        cb = self._callback(tmp_path)
+        self._validate(cb, 0, face=0.80, hand=0.50, weight=0.0)
+        self._validate(cb, 1, face=0.79, hand=0.50, weight=1.0)
+
+        assert not (tmp_path / "checkpoint_parts_best_ema_ep1.pth").exists()
+
+    def test_hand_mean_gain_alone_writes_a_file(self, tmp_path: Path) -> None:
+        """The left/right mean counts as its own part."""
+        cb = self._callback(tmp_path)
+        self._validate(cb, 0, face=0.80, hand=0.50, weight=0.0)
+        self._validate(cb, 1, face=0.80, hand=0.51, weight=1.0)
+
+        assert (tmp_path / "checkpoint_parts_best_ema_ep1.pth").exists()
+
+    def test_earlier_file_keeps_its_own_weights(self, tmp_path: Path) -> None:
+        """Later epochs never change an earlier part-best file (no links between them)."""
+        cb = self._callback(tmp_path)
+        self._validate(cb, 0, face=0.80, hand=0.50, weight=0.0)
+        self._validate(cb, 1, face=0.81, hand=0.50, weight=1.0)
+        self._validate(cb, 2, face=0.82, hand=0.50, weight=2.0)
+
+        checkpoint = torch.load(tmp_path / "checkpoint_parts_best_ema_ep1.pth", map_location="cpu", weights_only=False)
+
+        assert checkpoint["model"]["w"].item() == 1.0
+
+    def test_existing_file_is_not_replaced(self, tmp_path: Path) -> None:
+        """A file already on disk under the same name is left untouched."""
+        (tmp_path / "checkpoint_parts_best_ema_ep0.pth").write_text("keep")
+        cb = self._callback(tmp_path)
+        self._validate(cb, 0, face=0.80, hand=0.50, weight=0.0)
+
+        assert (tmp_path / "checkpoint_parts_best_ema_ep0.pth").read_text() == "keep"
+
+    def test_live_track_needs_base_model_evaluation(self, tmp_path: Path) -> None:
+        """Live part bests are written only when validation evaluates the live weights."""
+        cb = self._callback(tmp_path, evaluates_base_model=False)
+        metrics = {
+            **_part_metrics("val/ema_keypoint_map_", 0.6, 0.8, 0.5),
+            **_part_metrics("val/keypoint_map_", 0.6, 0.8, 0.5),
+        }
+        trainer = _make_trainer(metrics, current_epoch=0, callbacks=[_ema_callback_with(0.0)])
+        cb.on_validation_end(trainer, _make_pl_module())
+
+        assert not (tmp_path / "checkpoint_parts_best_live_ep0.pth").exists()
+
+    def test_live_track_writes_live_weights(self, tmp_path: Path) -> None:
+        """With the base model evaluated, the live file holds the live weights, not the EMA ones."""
+        cb = self._callback(tmp_path, evaluates_base_model=True)
+        metrics = {
+            **_part_metrics("val/ema_keypoint_map_", 0.6, 0.8, 0.5),
+            **_part_metrics("val/keypoint_map_", 0.6, 0.8, 0.5),
+        }
+        trainer = _make_trainer(metrics, current_epoch=0, callbacks=[_ema_callback_with(5.0)])
+        cb.on_validation_end(trainer, _make_pl_module())
+
+        checkpoint = torch.load(tmp_path / "checkpoint_parts_best_live_ep0.pth", map_location="cpu", weights_only=False)
+
+        assert checkpoint["model"]["w"].item() == 0.0
+
+    def test_part_bests_survive_state_dict_round_trip(self, tmp_path: Path) -> None:
+        """A resumed run keeps its part high-water marks, so it does not re-save an old level."""
+        cb = self._callback(tmp_path)
+        self._validate(cb, 0, face=0.80, hand=0.50, weight=0.0)
+        resumed = self._callback(tmp_path)
+        resumed.load_state_dict(cb.state_dict())
+
+        assert resumed._best_parts == cb._best_parts
+
+
 class TestBestModelCallback:
     """Verify best-model checkpoint saving and selection."""
 

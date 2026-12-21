@@ -449,6 +449,9 @@ def _append_training_callbacks(
             run_test=tc.run_test,
             skip_best_epochs=tc.skip_best_epochs,
             smooth_alpha=best_model_smooth_alpha,
+            # COMET3D: keep the weights of every epoch that sets a new best in any whole-body part (no-op when the
+            # per-part metrics are not logged).
+            part_metrics=("body", "foot", "face", "lefthand", "righthand", "hand"),
         )
     )
 

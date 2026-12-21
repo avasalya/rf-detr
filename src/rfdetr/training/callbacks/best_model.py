@@ -135,6 +135,13 @@ class BestModelCallback(ModelCheckpoint):
             ``monitor_regular`` then carries the EMA score mirrored by ``COCOEvalCallback`` while this track saves
             base weights. The EMA track still runs, and ``on_fit_end`` promotes its checkpoint to
             ``checkpoint_best_total.pth``.
+        part_metrics: COMET3D. Metric suffixes such as ``("body", "foot", "face", "lefthand", "righthand", "hand")``
+            appended to the monitor key's prefix (``val/ema_keypoint_map_`` / ``val/keypoint_map_``); ``"hand"`` is
+            the mean of ``lefthand`` and ``righthand``. Whenever any of them sets a new best (strictly higher), the
+            weights validated in that epoch are written at once to a new file ``checkpoint_parts_best_ema_ep<N>.pth``
+            (EMA) or ``checkpoint_parts_best_live_ep<N>.pth`` (live, only when the base model is evaluated). The file
+            is written from the weights in memory, never copied or linked from another checkpoint, and an existing
+            file is never replaced. Empty (default) disables the track.
 
     Examples:
         Skip the first 3 epochs so pretrained weights do not dominate:
@@ -158,6 +165,7 @@ class BestModelCallback(ModelCheckpoint):
         skip_best_epochs: int = 0,
         smooth_alpha: float = 0.0,
         evaluates_base_model: bool = True,
+        part_metrics: tuple[str, ...] = (),
     ) -> None:
         super().__init__(
             dirpath=output_dir,
@@ -195,6 +203,9 @@ class BestModelCallback(ModelCheckpoint):
         self._best_raw_regular: float = 0.0
         # Stash current pl_module so _save_checkpoint (no pl_module param) can access it.
         self._current_pl_module: LightningModule | None = None
+        # COMET3D: per-part best tracking (see _save_part_bests). Keys: "<weights>/<part>", weights = "ema" | "live".
+        self._part_metrics: tuple[str, ...] = tuple(part_metrics)
+        self._best_parts: dict[str, float] = {}
 
     @staticmethod
     def _build_checkpoint_payload(
@@ -353,6 +364,25 @@ class BestModelCallback(ModelCheckpoint):
             Internal helper called by ``on_validation_end`` (best EMA) and ``on_fit_end``
             (guaranteed ``checkpoint_best_ema.pth`` and ``last_ema.pth``).
         """
+        self._write_weights_checkpoint(trainer, pl_module, ema_state_dict, dest, share_ema_model_state=True)
+
+    def _write_weights_checkpoint(
+        self,
+        trainer: Trainer,
+        pl_module: LightningModule,
+        model_state_dict: dict[str, Tensor],
+        dest: Path,
+        share_ema_model_state: bool,
+    ) -> None:
+        """Write ``model_state_dict`` as a full RF-DETR payload to ``dest`` (temporary file, then rename).
+
+        Args:
+            trainer: Active Lightning trainer providing epoch/step counters.
+            pl_module: The ``RFDETRModelModule`` being trained.
+            model_state_dict: Weights to persist (EMA or live).
+            dest: Destination checkpoint path.
+            share_ema_model_state: ``True`` only when ``model_state_dict`` holds the EMA weights.
+        """
         ema_train_config = cast("RFDETRModelModule", pl_module).train_config
         dataset_class_names = getattr(trainer.datamodule, "class_names", None)  # type: ignore[attr-defined]
         if (
@@ -367,12 +397,12 @@ class BestModelCallback(ModelCheckpoint):
         tmp = dest.with_name(dest.name + ".tmp")
         torch.save(
             self._build_checkpoint_payload(
-                ema_state_dict,
+                model_state_dict,
                 ema_args_dict,
                 trainer,
                 model_name=self._resolve_model_name(pl_module),
-                model_config_dict=self._serialize_model_config(pl_module, ema_state_dict),
-                share_ema_model_state=True,
+                model_config_dict=self._serialize_model_config(pl_module, model_state_dict),
+                share_ema_model_state=share_ema_model_state,
             ),
             tmp,
         )
@@ -465,6 +495,8 @@ class BestModelCallback(ModelCheckpoint):
         state["_best_ema"] = self._best_ema
         state["_smoothed_regular"] = self._smoothed_regular
         state["_best_raw_regular"] = self._best_raw_regular
+        if self._part_metrics:
+            state["_best_parts"] = dict(self._best_parts)
         return state
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
@@ -489,6 +521,9 @@ class BestModelCallback(ModelCheckpoint):
         self._best_raw_regular = float(state.pop("_best_raw_regular", 0.0))
         if not math.isfinite(self._best_raw_regular):
             self._best_raw_regular = 0.0
+        best_parts = state.pop("_best_parts", None)
+        if isinstance(best_parts, dict):
+            self._best_parts = {str(k): float(v) for k, v in best_parts.items() if math.isfinite(float(v))}
         super().load_state_dict(state)
 
     def _save_checkpoint(self, trainer: Trainer, filepath: str) -> None:
@@ -620,6 +655,8 @@ class BestModelCallback(ModelCheckpoint):
             else:
                 super().on_validation_end(trainer, pl_module)
 
+        if self._part_metrics and trainer.is_global_zero:
+            self._save_part_bests(trainer, pl_module)
         # EMA model — custom tracking on top of parent. Independent of the regular-monitor
         # guard above: when the base model is not evaluated this is the only track that runs.
         if self._monitor_ema is None or not trainer.is_global_zero:
@@ -639,6 +676,51 @@ class BestModelCallback(ModelCheckpoint):
                 ema_val,
                 trainer.current_epoch,
             )
+
+    def _save_part_bests(self, trainer: Trainer, pl_module: LightningModule) -> None:
+        """COMET3D: write this epoch's weights to a new file when any part metric sets a new best.
+
+        Checked separately for the EMA weights and, when the base model is evaluated, the live weights. The file is
+        written from the weights in memory at the moment of validation, so its name always matches its content.
+        """
+        tracks: list[tuple[str, str]] = []
+        if self._monitor_ema is not None:
+            tracks.append(("ema", self._monitor_ema))
+        if self._evaluates_base_model and self.monitor is not None:
+            tracks.append(("live", self.monitor))
+        epoch = trainer.current_epoch
+        for weights, monitor in tracks:
+            if not monitor.endswith("_50_95"):
+                continue
+            prefix = monitor.removesuffix("50_95")
+            raw: dict[str, float] = {}
+            for name, value in trainer.callback_metrics.items():
+                if name.startswith(prefix):
+                    raw[name.removeprefix(prefix)] = float(value)
+            if "lefthand" in raw and "righthand" in raw:
+                raw["hand"] = (raw["lefthand"] + raw["righthand"]) / 2
+            improved = []
+            for part in self._part_metrics:
+                value = raw.get(part)
+                if value is None or not math.isfinite(value):
+                    continue
+                key = f"{weights}/{part}"
+                if value > self._best_parts.get(key, -math.inf):
+                    self._best_parts[key] = value
+                    improved.append(f"{part} {value:.4f}")
+            if not improved:
+                continue
+            dest = self._output_dir / f"checkpoint_parts_best_{weights}_ep{epoch}.pth"
+            if dest.exists():
+                logger.warning("%s exists; not replaced (new best %s)", dest, ", ".join(improved))
+                continue
+            self._output_dir.mkdir(parents=True, exist_ok=True)
+            if weights == "ema":
+                state_dict = self._get_ema_model_state_dict(trainer, pl_module)
+            else:
+                state_dict = self._get_live_model_state_dict(pl_module)
+            self._write_weights_checkpoint(trainer, pl_module, state_dict, dest, share_ema_model_state=weights == "ema")
+            logger.info("Part best (%s weights, epoch %d): %s -> %s", weights, epoch, ", ".join(improved), dest)
 
     def on_fit_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
         """Select the overall best model and optionally run test evaluation.
