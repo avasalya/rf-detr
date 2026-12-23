@@ -183,6 +183,18 @@ class TestPartRegionReferences:
         assert decoder.part_region_mix.grad is not None
         assert bool((decoder.part_region_mix.grad != 0).all())
 
+    @pytest.mark.parametrize("start", [-3e-4, 0.0, 0.5, 1.5])
+    def test_several_layers_in_training_keep_the_graph_valid(self, start: float) -> None:
+        """The method runs once per decoder layer: its later calls must not write the mix the first call used."""
+        decoder, tokens, boxes = self._decoder_and_tokens()
+        with torch.no_grad():
+            decoder.part_region_mix.fill_(start)
+        decoder.train()
+        total = sum(decoder._part_region_references(tokens, boxes, None)[0].sum() for _ in range(4))
+        total.backward()
+        assert decoder.part_region_mix.grad is not None
+        assert bool(((decoder.part_region_mix >= 0) & (decoder.part_region_mix <= 1)).all())
+
     def test_mix_below_zero_is_left_as_stored_in_eval(self) -> None:
         """Eval never writes the parameter: a stored negative mix is read as 0 and stays as it is."""
         decoder, tokens, boxes = self._decoder_and_tokens()
@@ -319,6 +331,21 @@ class TestTransformerPartRegions:
         assert actual.shape == expected.shape
         assert torch.equal(actual[0], expected[0])
         assert not torch.allclose(actual[1][:, :, 2:], expected[1][:, :, 2:])
+
+    @pytest.mark.parametrize("start", [-3e-4, 0.0, 0.5])
+    def test_training_backward_through_four_decoder_layers(self, start: float) -> None:
+        """Forward and backward of the 4-layer decoder in training, the mix at, below and above its start value
+        (job 3283278 of 2026-12-23 failed here: the mix was written in place in every layer)."""
+        torch.manual_seed(0)
+        regions = _transformer(PART_REGIONS, num_decoder_layers=4)
+        object.__setattr__(regions.decoder, "_keypoint_head", MLP(HIDDEN, HIDDEN, 8, 3))
+        with torch.no_grad():
+            regions.decoder.part_region_mix.fill_(start)
+        regions.train()
+        arguments, _ = _inputs()
+        tokens = regions(*arguments, cross_attn_srcs=None)[KEYPOINT_TOKENS]
+        tokens.sum().backward()
+        assert regions.decoder.part_region_mix.grad is not None
 
     def test_training_mode_with_query_groups(self) -> None:
         """Training (several query groups) runs and gives one token set per query of every group."""

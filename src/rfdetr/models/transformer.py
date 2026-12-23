@@ -1721,8 +1721,12 @@ class TransformerDecoder(nn.Module):
             # Keep the parameter itself inside [0, 1] (projected gradient step). ``clamp`` passes no gradient to a
             # value outside its range: a mix that an optimizer step moved below 0 stayed there for the rest of the
             # run (-0.0001 to -0.0003 in every checkpoint up to 2026-12-23), the part-box read could never open.
+            # Written only when a value is out of range, so only in the first call after an optimizer step: this
+            # method runs once per decoder layer, and an in-place write after the first use in a forward would
+            # invalidate that forward's graph.
             with torch.no_grad():
-                self.part_region_mix.clamp_(0.0, 1.0)
+                if bool(((self.part_region_mix < 0.0) | (self.part_region_mix > 1.0)).any()):
+                    self.part_region_mix.clamp_(0.0, 1.0)
         mix = self.part_region_mix.clamp(0.0, 1.0).to(token_boxes.dtype)
         mix = torch.cat([mix, mix.new_zeros(1)])[self._part_region_group_index]  # [K]
         token_boxes = person + mix[:, None] * (token_boxes - person)
