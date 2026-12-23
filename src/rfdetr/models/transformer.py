@@ -1717,6 +1717,12 @@ class TransformerDecoder(nn.Module):
             in_part[:, None].expand_as(frames), frames, frames.new_tensor([0.0, 0.0, 1.0, 1.0]).expand_as(frames)
         )
         # Where the tokens read: from the person box towards the part box by the part's ``part_region_mix``.
+        if self.training and not self._export:
+            # Keep the parameter itself inside [0, 1] (projected gradient step). ``clamp`` passes no gradient to a
+            # value outside its range: a mix that an optimizer step moved below 0 stayed there for the rest of the
+            # run (-0.0001 to -0.0003 in every checkpoint up to 2026-12-23), the part-box read could never open.
+            with torch.no_grad():
+                self.part_region_mix.clamp_(0.0, 1.0)
         mix = self.part_region_mix.clamp(0.0, 1.0).to(token_boxes.dtype)
         mix = torch.cat([mix, mix.new_zeros(1)])[self._part_region_group_index]  # [K]
         token_boxes = person + mix[:, None] * (token_boxes - person)

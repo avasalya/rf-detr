@@ -171,6 +171,28 @@ class TestPartRegionReferences:
         assert tokens.grad is None
         assert decoder.part_region_mix.grad is not None
 
+    def test_mix_below_zero_is_put_back_and_gets_a_gradient_in_training(self) -> None:
+        """A mix an optimizer step moved below 0 returns to 0 in training and gets a gradient again."""
+        decoder, tokens, boxes = self._decoder_and_tokens()
+        with torch.no_grad():
+            decoder.part_region_mix.fill_(-3e-4)
+        decoder.train()
+        reference, _, _ = decoder._part_region_references(tokens, boxes, None)
+        reference.sum().backward()
+        assert decoder.part_region_mix.tolist() == [0.0] * len(PART_REGIONS)
+        assert decoder.part_region_mix.grad is not None
+        assert bool((decoder.part_region_mix.grad != 0).all())
+
+    def test_mix_below_zero_is_left_as_stored_in_eval(self) -> None:
+        """Eval never writes the parameter: a stored negative mix is read as 0 and stays as it is."""
+        decoder, tokens, boxes = self._decoder_and_tokens()
+        with torch.no_grad():
+            decoder.part_region_mix.fill_(-3e-4)
+            reference, _, _ = decoder._part_region_references(tokens, boxes, None)
+        reference = reference.reshape(2, NUM_QUERIES, NUM_KEYPOINTS, 4)
+        torch.testing.assert_close(reference, boxes[:, :, None].expand(2, NUM_QUERIES, NUM_KEYPOINTS, 4))
+        assert bool((decoder.part_region_mix < 0).all())
+
     def test_closed_mix_reads_the_person_box(self) -> None:
         """At its start value 0 ``part_region_mix`` keeps every token on the person box."""
         decoder = _transformer_pair(opened=False)[1].decoder
