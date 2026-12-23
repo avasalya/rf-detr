@@ -254,6 +254,56 @@ class TestStallDecisions:
         trainer = _validate(_callback(swa_min_cycles=1), scheduler, [0.5, 0.6, 0.7, 0.8])
         assert trainer.should_stop is False
 
+    def test_a_part_best_keeps_the_lr_while_the_monitor_is_flat(self) -> None:
+        """Whole-body flat, one part rising at every validation: no cut (the same values cut without parts)."""
+        part = MONITOR + "_hand"
+        callback = PlateauLRScaleCallback(MONITOR, patience=2, factor=0.1, min_delta=0.0, part_monitors=(part,))
+        scheduler = _scheduler()
+        trainer = _stall_trainer(scheduler, 0.5)
+        for hand in (0.30, 0.31, 0.32, 0.33, 0.34):
+            trainer.callback_metrics[part] = torch.tensor(hand)
+            callback.on_validation_end(trainer, None)
+        assert (scheduler.lr_lambdas[0].cuts, callback.wait, callback.best_parts[part]) == (0, 0, pytest.approx(0.34))
+
+    def test_flat_parts_and_flat_monitor_still_cut(self) -> None:
+        part = MONITOR + "_hand"
+        callback = PlateauLRScaleCallback(MONITOR, patience=2, factor=0.1, min_delta=0.0, part_monitors=(part,))
+        scheduler = _scheduler()
+        trainer = _stall_trainer(scheduler, 0.5)
+        trainer.callback_metrics[part] = torch.tensor(0.3)
+        for _ in range(3):
+            callback.on_validation_end(trainer, None)
+        assert scheduler.lr_lambdas[0].cuts == 1
+
+    def test_part_rise_below_min_delta_is_a_stall(self) -> None:
+        part = MONITOR + "_hand"
+        callback = PlateauLRScaleCallback(MONITOR, patience=2, factor=0.1, min_delta=0.001, part_monitors=(part,))
+        scheduler = _scheduler()
+        trainer = _stall_trainer(scheduler, 0.5)
+        for hand in (0.3000, 0.3002, 0.3004):
+            trainer.callback_metrics[part] = torch.tensor(hand)
+            callback.on_validation_end(trainer, None)
+        assert scheduler.lr_lambdas[0].cuts == 1
+
+    def test_absent_part_metric_is_skipped(self) -> None:
+        callback = PlateauLRScaleCallback(MONITOR, patience=2, factor=0.1, min_delta=0.0, part_monitors=("val/none",))
+        scheduler = _scheduler()
+        _validate(callback, scheduler, [0.5, 0.5, 0.5])
+        assert (scheduler.lr_lambdas[0].cuts, callback.best_parts) == (1, {})
+
+    def test_part_bests_survive_a_state_round_trip(self) -> None:
+        part = MONITOR + "_hand"
+        callback = PlateauLRScaleCallback(MONITOR, patience=2, part_monitors=(part,))
+        callback.best_parts[part] = 0.4
+        restored = PlateauLRScaleCallback(MONITOR, patience=2, part_monitors=(part,))
+        restored.load_state_dict(callback.state_dict())
+        assert restored.best_parts == {part: 0.4}
+
+    def test_old_state_without_part_bests_loads(self) -> None:
+        callback = PlateauLRScaleCallback(MONITOR, patience=2, part_monitors=(MONITOR + "_hand",))
+        callback.load_state_dict({"best": 0.6, "wait": 1})
+        assert (callback.best, callback.wait, callback.best_parts) == (0.6, 1, {})
+
     def test_train_start_resets_the_counter_and_keeps_the_best(self) -> None:
         callback = _callback()
         callback.load_state_dict({"best": 0.6, "wait": 1})

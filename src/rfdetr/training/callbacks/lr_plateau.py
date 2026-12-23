@@ -30,6 +30,11 @@ class PlateauLRScaleCallback(Callback):
     Improvement means the monitored value rose by more than ``min_delta`` over the best seen so far. Validations
     where the metric is absent (``eval_interval``) are skipped.
 
+    COMET3D: with ``part_monitors`` a validation is a stall only when neither the monitored value nor any of these
+    part metrics rose by more than ``min_delta`` over its own best. A run whose hands or face still rise while the
+    whole-body score is flat keeps its LR (run comet2d_HD_1032, 2026-12-23: hands set a new best at every epoch
+    from 12 to 16 and the whole-body-only rule cut the LR at epoch 17).
+
     Args:
         monitor: Metric key in ``trainer.callback_metrics`` (higher is better).
         patience: Validations without improvement before a drop.
@@ -38,11 +43,15 @@ class PlateauLRScaleCallback(Callback):
         min_delta: Minimum increase that counts as improvement.
         transition_epochs: ``adaptive`` only: length of the smooth scale transition.
         swa_min_cycles: ``plateau_swa`` only: SWA cycles averaged before the run may stop.
+        part_monitors: COMET3D. More metric keys (higher is better) whose new best also counts as improvement;
+            keys absent from ``trainer.callback_metrics`` are skipped.
 
     Examples:
         >>> cb = PlateauLRScaleCallback("val/ema_keypoint_map_weighted", patience=4)
         >>> cb.state_dict()["wait"]
         0
+        >>> PlateauLRScaleCallback("val/m", patience=4, part_monitors=("val/m_face",)).part_monitors
+        ('val/m_face',)
     """
 
     def __init__(
@@ -54,6 +63,7 @@ class PlateauLRScaleCallback(Callback):
         min_delta: float = 0.001,
         transition_epochs: float = 3.0,
         swa_min_cycles: int = 12,
+        part_monitors: tuple[str, ...] = (),
     ) -> None:
         super().__init__()
         self.transition_epochs = float(transition_epochs)
@@ -63,8 +73,22 @@ class PlateauLRScaleCallback(Callback):
         self.min_scale = float(min_scale)
         self.min_delta = float(min_delta)
         self.swa_min_cycles = int(swa_min_cycles)
+        self.part_monitors = tuple(part_monitors)
         self.best = -math.inf
+        self.best_parts: dict[str, float] = {}
         self.wait = 0
+
+    def _parts_improved(self, trainer: pl.Trainer) -> list[str]:
+        """Update the best of every part metric present; return the keys that rose by more than ``min_delta``."""
+        improved = []
+        for key in self.part_monitors:
+            value = trainer.callback_metrics.get(key)
+            if value is None or not math.isfinite(float(value)):
+                continue
+            if float(value) > self.best_parts.get(key, -math.inf) + self.min_delta:
+                self.best_parts[key] = float(value)
+                improved.append(key)
+        return improved
 
     def _lambdas(self, trainer: pl.Trainer) -> list[tuple[Any, Any]]:
         """Distinct managed LR lambdas (``LambdaLR`` repeats one lambda object per parameter group)."""
@@ -137,8 +161,12 @@ class PlateauLRScaleCallback(Callback):
         if value is None:
             return
         current = float(value)
+        parts_improved = self._parts_improved(trainer)  # every part's best is updated, whatever the monitor did
         if current > self.best + self.min_delta:
             self.best = current
+            self.wait = 0
+            return
+        if parts_improved:
             self.wait = 0
             return
         self.wait += 1
@@ -186,9 +214,10 @@ class PlateauLRScaleCallback(Callback):
 
     def state_dict(self) -> dict[str, Any]:
         """Persist the patience state (the scale itself lives in the scheduler state)."""
-        return {"best": self.best, "wait": self.wait}
+        return {"best": self.best, "wait": self.wait, "best_parts": dict(self.best_parts)}
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Restore the patience state."""
         self.best = float(state_dict.get("best", -math.inf))
         self.wait = int(state_dict.get("wait", 0))
+        self.best_parts = {str(k): float(v) for k, v in state_dict.get("best_parts", {}).items()}
