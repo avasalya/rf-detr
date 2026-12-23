@@ -459,8 +459,14 @@ def _append_training_callbacks(
         kwargs = tc.lr_scheduler_kwargs
         patience = int(kwargs.get("plateau_patience", 0))
         if patience > 0:
+            # COMET3D: a new best of any whole-body part also counts as improvement (keys exist only with
+            # keypoint_part_metrics=True; absent keys are skipped).
+            part_prefix = "val/ema_keypoint_map_" if monitor_ema else "val/keypoint_map_"
             callbacks.append(
                 PlateauLRScaleCallback(
+                    part_monitors=tuple(part_prefix + p for p in ("body", "foot", "face", "lefthand", "righthand"))
+                    if has_keypoints
+                    else (),
                     monitor=monitor_ema or monitor_regular,
                     patience=patience,
                     factor=float(kwargs.get("plateau_factor", 0.3)),
