@@ -531,6 +531,19 @@ class TestConfig:
         with pytest.raises(ValueError, match="need keypoint_part_tokens"):
             RFDETRKeypointPreviewConfig(pretrain_weights=None, **{option: True})
 
+    def test_tile_size_is_set_by_the_config_and_reaches_the_model_args(self) -> None:
+        from rfdetr._namespace import _MC_NAMESPACE_FIELDS  # noqa: PLC0415
+        config = RFDETRKeypointPreviewConfig(
+            pretrain_weights=None,
+            keypoint_part_regions=[[23, 91], [91, 112], [112, 133]],
+            keypoint_fine_stride=4,
+            keypoint_part_tokens=[3, 4, 5],
+            keypoint_part_token_tile=6,
+        )
+        assert config.keypoint_part_token_tile == 6
+        assert RFDETRKeypointPreviewConfig(pretrain_weights=None).keypoint_part_token_tile == 4
+        assert "keypoint_part_token_tile" in _MC_NAMESPACE_FIELDS
+
     def test_token_regions_need_part_tokens(self) -> None:
         with pytest.raises(ValueError, match="keypoint_part_token_regions needs keypoint_part_tokens"):
             RFDETRKeypointPreviewConfig(pretrain_weights=None, keypoint_part_token_regions=[[23, 91]])

@@ -850,6 +850,10 @@ class ModelConfig(BaseConfig):
     # tiles in 80% of the images with any, in 16 tiles in 94% (60% and 82% with 11 to 14 people).
     keypoint_part_token_tiles: int = Field(default=8, ge=1)
     keypoint_part_token_zoom: Literal[2, 3] = 2
+    # Part tokens: tile side in patch tokens (4 = 48 px at patch 12). Keep the tile's share of a face or hand as the
+    # input grows: on COCO-WholeBody val 65% of faces and 76% of hands fit a 48 px tile at 672 px, but only 45% and 54%
+    # at 1032 px; a 72 px tile (6) fits 64% and 75% there (measured 2026-12-23).
+    keypoint_part_token_tile: int = Field(default=4, ge=1)
     # Part tokens: tiles placed at the score peaks without overlap in place of the fixed tile grid (the grid splits a
     # small face or hand over 4 tiles at the median on COCO-WholeBody val at 672 px).
     keypoint_part_token_centred: bool = False

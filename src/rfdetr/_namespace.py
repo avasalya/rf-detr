@@ -72,6 +72,7 @@ _MC_NAMESPACE_FIELDS = {
     "keypoint_part_tokens",
     "keypoint_part_token_tiles",
     "keypoint_part_token_zoom",
+    "keypoint_part_token_tile",
     "keypoint_part_token_centred",
     "keypoint_part_token_dam",
     "keypoint_part_token_regions",
